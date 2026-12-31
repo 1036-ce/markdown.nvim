@@ -7,7 +7,6 @@ local M = {}
 local blocks = ts.query.parse('markdown', [[
   (atx_heading) @heading
   (setext_heading) @setext
-  [(pipe_table) (ERROR)] @table
   [(list_marker_minus) (list_marker_plus) (list_marker_star)
    (list_marker_dot) (list_marker_parenthesis)] @list
   [(block_quote_marker) (block_continuation)] @quote
@@ -15,6 +14,8 @@ local blocks = ts.query.parse('markdown', [[
   [(fenced_code_block) (indented_code_block)] @code
   (fenced_code_block_delimiter) @fence
 ]])
+
+local tables = ts.query.parse('markdown', '[(pipe_table) (ERROR)] @table')
 
 local inlines = ts.query.parse('markdown_inline', [[
   (strong_emphasis) @Bold
@@ -29,10 +30,16 @@ local inlines = ts.query.parse('markdown_inline', [[
 local function mark(ctx, row, col, erow, ecol, group, extra)
   -- Use the same conceal rules for measuring inline Markdown inside cells.
   if ctx.measure then
+    if ctx.spans then
+      table.insert(ctx.spans, { col + 1, ecol, group, extra and extra.conceal })
+    end
     if extra and extra.conceal then
       ctx.measure = ctx.measure - vim.fn.strdisplaywidth(ctx.buf:sub(col + 1, ecol))
         + vim.fn.strdisplaywidth(extra.conceal)
     end
+    return
+  end
+  if ctx.view and ctx.view.rows[row] == 'wrapped' then
     return
   end
   local opts = extra or {}
@@ -92,8 +99,6 @@ local function block(ctx, name, node)
     local row, col, _, last = underline:range()
     mark(ctx, r, c, row, 0, 'Heading' .. (underline:type() == 'setext_h1_underline' and 1 or 2))
     replace(ctx, row, col, last)
-  elseif name == 'table' and opts.tables then
-    require('markdown.table').draw(ctx, node, mark)
   elseif name == 'list' then
     list(ctx, node, r, c, ec)
   elseif name == 'quote' and ec > c then
@@ -162,15 +167,14 @@ local function capture(ctx, tree, query, handler, first, last)
   end
 end
 
-local function measure_inline(text)
-  local ctx = { buf = text, measure = vim.fn.strdisplaywidth(text) }
+local function measure_inline(text, collect)
+  local ctx = { buf = text, measure = vim.fn.strdisplaywidth(text), spans = collect and {} }
   local tree = ts.get_string_parser(text, 'markdown_inline'):parse()[1]
   capture(ctx, tree, inlines, inline, 0, 1)
-  return ctx.measure
+  return ctx.measure, ctx.spans
 end
 
 local function draw(ctx, first, last)
-  ctx.first, ctx.last = first, last
   capture(ctx, ctx.parser:trees()[1], blocks, block, first, last)
   local child = ctx.parser:children().markdown_inline
   if not child then
@@ -203,7 +207,10 @@ function M.init_tables(buf)
   api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_text = { { '' } }, virt_text_pos = 'inline' })
 end
 
-function M.clear(buf)
+function M.clear(buf, state)
+  if package.loaded['markdown.table'] then
+    require('markdown.table').clear(buf, state)
+  end
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 end
 
@@ -215,19 +222,39 @@ function M.start(active)
       if not state then
         return false
       end
+      -- The previous bottom is an estimate based on source line heights.
+      -- Compact tables may expose more rows on the very same redraw.
+      local last = config.options.tables and top + api.nvim_win_get_height(win) or bottom + 1
       local hl = ts.highlighter.active[buf]
-      if not hl or hl.tree ~= state.parser then
-        state.parser:parse({ top, bottom + 1 })
-      elseif hl.parsing then
+      if hl and hl.tree == state.parser and hl.parsing then
         return false
+      end
+      if not hl or hl.tree ~= state.parser or last > bottom + 1 then
+        state.parser:parse({ top, math.max(last, bottom + 1) })
       end
       ctx = {
         buf = buf,
+        win = win,
         parser = state.parser,
         state = state,
         cell_width = measure_inline,
         width = api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff,
       }
+      if config.options.tables then
+        local tree = state.parser:trees()[1]
+        ctx.first, ctx.last = top, last
+        if state.table_views then
+          require('markdown.table').prepare(ctx)
+        end
+        if tree then
+          for _, node in tables:iter_captures(tree:root(), buf, top, ctx.last) do
+            require('markdown.table').draw(ctx, node, mark)
+          end
+        end
+        if ctx.view then
+          require('markdown.table').finish(ctx)
+        end
+      end
     end,
     on_range = function(_, _, _, first, _, last, col)
       draw(ctx, first, last + (col > 0 and 1 or 0))

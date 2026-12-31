@@ -1,5 +1,71 @@
 local api = vim.api
+local config = require('markdown.config')
 local M = {}
+
+function M.clear(buf, state)
+  for _, view in pairs(state.table_views or {}) do
+    api.nvim_buf_clear_namespace(buf, view.ns, 0, -1)
+  end
+  state.table_views = nil
+end
+
+-- Leave a right margin without shrinking narrow splits below 40 columns.
+-- Neovim still wraps source text at the full window width.
+local function table_limit(width)
+  local maximum = config.options.table_max_width
+  if maximum == 0 then
+    return width
+  end
+  return math.min(maximum, width, math.max(40, math.floor(width * 0.9)))
+end
+
+-- A split can wrap at a different column from its neighbor. Keep only
+-- that window's visible layout marks and invalidate them after resizing.
+function M.prepare(ctx)
+  local state, win = ctx.state, ctx.win
+  local tick = api.nvim_buf_get_changedtick(ctx.buf)
+  if state.table_tick ~= tick then
+    M.clear(ctx.buf, state)
+    state.tables, state.table_tick, state.table_views = {}, tick, {}
+  end
+  local views = state.table_views
+  local wrap = vim.wo[win].wrap
+  for id, view in pairs(views) do
+    if not api.nvim_win_is_valid(id) or api.nvim_win_get_buf(id) ~= ctx.buf
+        or (id == win and (view.width ~= ctx.width or view.wrap ~= wrap)) then
+      api.nvim_buf_clear_namespace(ctx.buf, view.ns, 0, -1)
+      views[id] = nil
+    end
+  end
+  if not views[win] then
+    local ns = api.nvim_create_namespace('markdown.table.' .. win)
+    api.nvim__ns_set(ns, { wins = { win } })
+    views[win] = {
+      ns = ns, width = ctx.width, limit = table_limit(ctx.width), wrap = wrap,
+      rows = {}, fits = {},
+      compact = {}, anchors = {},
+    }
+  end
+  ctx.view = views[win]
+end
+
+function M.finish(ctx)
+  local view = ctx.view
+  if view.top ~= ctx.first and next(view.compact) then
+    view.dirty = true
+  end
+  view.top = ctx.first
+  for row in pairs(view.rows) do
+    if row < ctx.first - 1 or row >= ctx.last or (row < ctx.first and view.compact[row]) then
+      api.nvim_buf_clear_namespace(ctx.buf, view.ns, row, row + 1)
+      view.dirty = view.dirty or view.compact[row] ~= nil
+      view.rows[row], view.compact[row] = nil, nil
+    end
+  end
+  if view.dirty then
+    require('markdown.wrap').flush(ctx)
+  end
+end
 
 -- Let Tree-sitter identify the table. Split only within those rows, since
 -- some Markdown parsers omit empty cells between adjacent pipes.
@@ -120,27 +186,65 @@ local function layout_table(ctx, node)
   for i, width in ipairs(layout.widths) do
     bars[i] = ('─'):rep(width + 2)
   end
-  layout.rule = layout.indent .. '├' .. table.concat(bars, '┼') .. '┤'
+  layout.rule = '├' .. table.concat(bars, '┼') .. '┤'
+  layout.width = prefix + #layout.indent + vim.fn.strdisplaywidth(layout.rule)
   return layout
 end
 
-local function draw_row(ctx, layout, mark, row, text)
+local function draw_inline(ctx, layout, mark, row, text)
   -- Replace gaps only. The actual cell text remains selectable and receives
   -- the same inline highlights and conceals as a normal paragraph.
   local pos = layout.prefix
+  -- The original line and inserted text both contribute to wrap decisions.
+  -- Short rows can keep using temporary marks. For rows that may wrap,
+  -- Neovim needs persistent inline marks to compute heights and scroll offsets.
+  local free = ctx.width - vim.fn.strdisplaywidth(text)
+  local wide = layout.width > free
+  local check = wide and ctx.view.wrap and layout.width <= ctx.width
+  if check and free < 0 then
+    return false
+  end
+  local function decorate(start, finish, group, opts)
+    if not wide then
+      mark(ctx, row, start, row, finish, group, opts)
+      return
+    end
+    opts.end_col, opts.priority = finish, opts.priority or 150
+    opts.hl_group = group and 'MarkdownPreview' .. group
+    api.nvim_buf_set_extmark(ctx.buf, ctx.view.ns, row, start, opts)
+    ctx.view.rows[row] = true
+  end
   local function gap(finish, border)
-    mark(ctx, row, pos, row, finish, nil, {
-      conceal = finish > pos and '' or nil,
-      virt_text = { { border, 'MarkdownPreviewTableBorder' } },
-      virt_text_pos = 'inline',
-    })
+    if wide and finish > pos then
+      -- Use existing pipe / space / dash positions first, so a separator
+      -- that exactly fits the window doesn't wrap onto a blank line.
+      local used = 0
+      for ch in border:gmatch('.[\128-\191]*') do
+        if pos == finish then
+          break
+        end
+        decorate(pos, pos + 1, 'TableBorder', { conceal = ch })
+        pos, used = pos + 1, used + #ch
+      end
+      border = border:sub(used + 1)
+    end
+    if check then
+      free = free - vim.fn.strdisplaywidth(border)
+    end
+    if pos < finish or border ~= '' then
+      decorate(pos, finish, nil, {
+        conceal = finish > pos and '' or nil,
+        virt_text = { { border, 'MarkdownPreviewTableBorder' } },
+        virt_text_pos = 'inline',
+      })
+    end
   end
   if row == layout.first + 1 then
-    gap(#text, layout.rule)
-    return
+    gap(#text, layout.indent .. layout.rule)
+    return true
   end
   if row == layout.first then
-    mark(ctx, row, pos, row, #text, 'TableHeader', { priority = 110 })
+    decorate(pos, #text, 'TableHeader', { priority = 110 })
   end
   local entries = cells(text, pos)
   local border = layout.indent .. '│'
@@ -155,7 +259,7 @@ local function draw_row(ctx, layout, mark, row, text)
       gap(cell.col, border)
       for at in value:gmatch('()\\|') do
         local slash = cell.col + at - 1
-        mark(ctx, row, slash, row, slash + 1, nil, { conceal = '' })
+        decorate(slash, slash + 1, nil, { conceal = '' })
       end
       pos = cell.col + #value
       border = ''
@@ -163,6 +267,12 @@ local function draw_row(ctx, layout, mark, row, text)
     border = border .. (' '):rep(slack - left + 1) .. '│'
   end
   gap(#text, border)
+  if check and free < 0 then
+    -- Even concealed source occupies space in Neovim's line layout.
+    api.nvim_buf_clear_namespace(ctx.buf, ctx.view.ns, row, row + 1)
+    return false
+  end
+  return true
 end
 
 function M.draw(ctx, node, mark)
@@ -177,9 +287,8 @@ function M.draw(ctx, node, mark)
     end
   end
   local state = ctx.state
-  local tick = api.nvim_buf_get_changedtick(ctx.buf)
-  if state.table_tick ~= tick then
-    state.tables, state.table_tick = {}, tick
+  if not ctx.view then
+    M.prepare(ctx)
   end
   local start = node:start()
   if state.tables[start] == nil then
@@ -190,12 +299,40 @@ function M.draw(ctx, node, mark)
     return
   end
   local first = math.max(layout.first, ctx.first)
+  -- Each divider consumes one screen line. Limit visible work to the
+  -- rows that can still fit, even in a table with thousands of entries.
+  local body = math.max(layout.first + 2, first)
+  local dividers = math.min(layout.last - body - 1, math.floor((ctx.last - body) / 2))
+  ctx.last = ctx.last - math.max(0, dividers)
   local last = math.min(layout.last, ctx.last)
   if first >= last then
     return
   end
+  local view = ctx.view
+  if view.wrap and layout.width > view.limit and view.fits[start] == nil then
+    view.fits[start] = require('markdown.wrap').fit(layout, view.limit, view.width) or false
+  end
+  local fit = view.fits[start]
   for i, text in ipairs(api.nvim_buf_get_lines(ctx.buf, first, last, false)) do
-    draw_row(ctx, layout, mark, first + i - 1, text)
+    local row = first + i - 1
+    local cached = view.rows[row]
+    if not cached or cached == 'rule' then
+      local separate = row > layout.first + 1 and row + 1 < layout.last
+      if fit or not draw_inline(ctx, layout, mark, row, text) then
+        local project = fit or {
+          layout = layout, widths = layout.widths, pad = 1, rule = layout.rule, width = layout.width,
+        }
+        require('markdown.wrap').draw(ctx, project, row, text, cells(text, layout.prefix), separate)
+        view.rows[row] = 'wrapped'
+      elseif separate and not cached then
+        local prefix = text:sub(1, layout.prefix):gsub('>', config.options.symbols.quote)
+        api.nvim_buf_set_extmark(ctx.buf, view.ns, row, 0, {
+          virt_lines = { { { prefix .. layout.indent .. layout.rule, 'MarkdownPreviewTableBorder' } } },
+          virt_lines_overflow = 'scroll',
+        })
+        view.rows[row] = view.rows[row] or 'rule'
+      end
+    end
   end
 end
 

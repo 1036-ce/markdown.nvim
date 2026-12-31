@@ -3,6 +3,7 @@ local defaults = {
   filetypes = { 'markdown' },
   headings = true,
   tables = true,
+  table_max_width = 100,
   code_blocks = true,
   links = true,
   checkboxes = true,
@@ -23,6 +24,8 @@ function M.setup(opts)
   for key, default in pairs(defaults) do
     vim.validate(key, options[key], type(default))
   end
+  local width = options.table_max_width
+  assert(width >= 0 and width % 1 == 0, 'table_max_width must be a non-negative integer')
   local function check_list(name, list, count)
     assert(vim.islist(list) and #list > 0 and (not count or #list == count), 'Invalid ' .. name)
     for _, item in ipairs(list) do

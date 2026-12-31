@@ -147,7 +147,7 @@ function M.disable(buf)
     return
   end
   M.active[buf] = nil
-  render.clear(buf)
+  render.clear(buf, state)
   for win in pairs(state.windows) do
     if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then
       restore(state, win)

@@ -96,17 +96,53 @@ Try `:edit tests/fixtures/tables.md` and `:Markdown toggle` from the project roo
 │ Name  │ Lang │ Count │
 ├───────┼──────┼───────┤
 │ 中文  │ Lua  │     2 │
+├───────┼──────┼───────┤
 │ Git ↗ │  sh  │   100 │
+├───────┼──────┼───────┤
 │ A|B   │  no  │     7 │
+├───────┼──────┼───────┤
 │ 🚀    │  Go  │     6 │
 ```
+
+Each pair of data rows has a horizontal divider. When a cell wraps, the
+divider appears after the last line of the tallest cell in that row.
 
 Outer pipes are optional. Use `\|` for a literal pipe inside a cell. Short
 rows get empty cells and extra cells expand the table. Tables inside lists
 and quotes retain their indentation. Fenced examples stay literal.
 
-Wide tables keep their full content. With `wrap` enabled, a row can continue
-on the next screen line. Use `:setlocal nowrap` for horizontal scrolling.
+With `wrap` enabled, tables keep their natural width up to **100 display
+columns** by default. Each split also leaves about 10% of its text area
+free on the right. The margin shrinks near 40 columns and disappears in
+narrower splits. Line numbers and other gutter columns are excluded.
+
+Set `table_max_width` to a smaller or larger column count to change the
+cap. Set it to `0` to use the full available width without a margin. If
+the cap is too small to show every column, the table uses the minimum
+width needed for its borders and cell contents.
+
+Short columns keep their natural width and longer columns share the
+remaining space. Text wraps **inside each cell**. Line breaks and row
+heights follow the displayed text. Hidden link targets, formatting
+delimiters and extra padding around cells take no space.
+
+```text
+│ ID │    说明    │ Text       │  N │
+├────┼────────────┼────────────┼────┤
+│ 1  │ 中文🙂中文 │ one two    │ 12 │
+│    │     🙂     │ three four │    │
+│    │            │ five       │    │
+├────┼────────────┼────────────┼────┤
+│ 2  │     字     │ site ↗     │  3 │
+```
+
+Use `gj` and `gk` to move by screen line. The cursor and selections still
+refer to the original Markdown. When hidden markup would create extra
+screen lines, the preview can display several rows as virtual lines on a
+shared anchor. The cursor may land on a neighboring row in these groups.
+Use `:setlocal nowrap` to keep natural column widths and scroll horizontally.
+If even the borders and minimum cell widths cannot fit, the table falls
+back to the window's normal overflow behavior.
 
 ## Configuration
 
@@ -118,6 +154,7 @@ require('markdown').setup({
   filetypes = { 'markdown' },
   headings = true,
   tables = true,
+  table_max_width = 100, -- display columns, 0 uses the full window
   code_blocks = true,
   links = true, -- includes images
   checkboxes = true,
@@ -160,9 +197,11 @@ window hooks. There are no polling timers or cursor-movement listeners.
 
 The first visible row of a table triggers a single width calculation for
 the whole table. Widths are cached until its buffer changes or preview
-ends. Only redrawn rows receive borders and padding. Neovim 0.12 needs
-one empty inline extmark per preview buffer to display these temporary
-decorations. The plugin removes it when you disable preview.
+ends. Short rows use temporary decorations with one empty inline extmark
+per preview buffer. For rows that may wrap, the plugin keeps window-scoped
+layout marks near the viewport so Neovim can calculate line heights and
+horizontal scroll offsets before drawing. Leaving preview clears all table
+marks.
 
 Neovim 0.12 normally conceals whole fence lines. To preserve those rows,
 `state.lua` temporarily suspends the two Markdown highlight queries on the
