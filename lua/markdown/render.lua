@@ -77,17 +77,7 @@ local function block(ctx, name, node)
   local r, c, er, ec = node:range()
   if name == 'heading' and opts.headings then
     local level = node:named_child(0):type():match('h(%d)')
-    local text = line(ctx, r)
-    local _, after = node:named_child(0):end_()
-    c = after - tonumber(level)
-    local first = text:find('%S', after + 1) or (#text + 1)
-    local last = text:find('%s+#+%s*$', first) or (#text + 1)
-    if text:sub(first):match('^#+%s*$') then
-      last = first
-    end
-    replace(ctx, r, c, first - 1)
-    replace(ctx, r, last - 1, #text)
-    mark(ctx, r, first - 1, r, last - 1, 'Heading' .. level)
+    mark(ctx, r, c, er, ec, 'Heading' .. level)
   elseif name == 'setext' and opts.headings then
     local underline = node:named_child(node:named_child_count() - 1)
     local row, col, _, last = underline:range()
@@ -111,18 +101,7 @@ local function block(ctx, name, node)
   elseif name == 'code' and opts.code_blocks then
     mark(ctx, r, c, er, ec, 'CodeBlock', { hl_eol = true, priority = 80 })
   elseif name == 'fence' and opts.code_blocks then
-    local info = node:next_named_sibling()
-    local lang = info and info:type() == 'info_string' and info:named_child(0)
-    local text = line(ctx, r)
-    c = text:find('[`~]', c + 1) - 1
-    if lang then
-      local _, first, _, last = lang:range()
-      replace(ctx, r, c, first)
-      mark(ctx, r, first, r, last, 'Language')
-      replace(ctx, r, last, #text)
-    else
-      replace(ctx, r, c, #text)
-    end
+    replace(ctx, r, c, #line(ctx, r))
   end
 end
 

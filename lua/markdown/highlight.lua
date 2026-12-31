@@ -11,10 +11,8 @@ local function define(name, attrs)
 end
 
 function M.setup()
-  local palette = { 'Title', 'Function', 'Identifier', 'String', 'DiagnosticWarn', 'Comment' }
-  for level, group in ipairs(palette) do
-    local fg = color(group).fg
-    define('Heading' .. level, { fg = fg, bold = true })
+  for level = 1, 6 do
+    define('Heading' .. level, { link = '@markup.heading.' .. level .. '.markdown' })
   end
   local bg = color('CursorLine').bg or color('Visual').bg
   define('Code', { bg = bg, fg = color('String').fg })
@@ -24,7 +22,7 @@ function M.setup()
   define('Strike', { strikethrough = true })
   for name, link in pairs({
     Bullet = 'Special', Checked = 'DiagnosticOk', Unchecked = 'Comment',
-    Quote = 'Comment', Rule = 'Comment', Language = 'Type',
+    Quote = 'Comment', Rule = 'Comment',
     Link = 'Underlined', Image = 'Special',
   }) do
     define(name, { link = link })

@@ -32,7 +32,7 @@ vim.cmd('Markdown enable')
 api.nvim_set_decoration_provider = register
 redraw()
 local first = elapsed(start)
-eq('Chapter 1', screen(1))
+eq('## Chapter 1', screen(1))
 eq('☑ item', screen(5))
 local frames, provider = {}, {}
 for i = 1, 100 do
@@ -44,7 +44,7 @@ for i = 1, 100 do
   redraw()
   frames[i] = elapsed(start)
   provider[i] = cost
-  eq('Chapter ' .. (1 + i * 9), screen(1))
+  eq('## Chapter ' .. (1 + i * 9), screen(1))
   eq('Text with bold and link ↗.', screen(3))
 end
 local function report(name, samples)

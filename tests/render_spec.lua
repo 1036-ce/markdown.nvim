@@ -1,23 +1,38 @@
 local api = vim.api
 local md = require('markdown')
 vim.cmd('edit tests/fixtures/sample.md')
+for level = 1, 6 do
+  api.nvim_set_hl(0, '@markup.heading.' .. level .. '.markdown', {
+    fg = 0xabcdef, bg = 0x101010 + level, bold = level % 2 == 1,
+  })
+end
 local buf = api.nvim_get_current_buf()
 local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
 redraw()
 local hl = vim.treesitter.highlighter.active[buf]
 local query = hl:get_query('markdown'):query()
 local original = vim.fn.screenattr(25, 1)
+local heading_attrs = {}
+for level = 1, 6 do
+  heading_attrs[level] = vim.fn.screenattr(level, level + 2)
+end
+local setext_attr = vim.fn.screenattr(31, 1)
 eq('# Hello 世界 ##', screen(1))
 for _ = 1, 2 do
   md.enable()
   redraw()
+  for level = 1, 6 do
+    eq(heading_attrs[level], vim.fn.screenattr(level, 1), 'marker style ' .. level)
+    eq(heading_attrs[level], vim.fn.screenattr(level, level + 2), 'heading style ' .. level)
+  end
+  eq(setext_attr, vim.fn.screenattr(31, 1), 'Setext heading style')
   local expected = {
-    [1] = 'Hello 世界', [2] = 'Title bold', [3] = 'Three', [4] = 'Four',
-    [5] = 'Five', [6] = 'Six', [8] = 'bold and italic and strike and code',
+    [1] = '# Hello 世界 ##', [2] = '## Title bold', [3] = '### Three', [4] = '#### Four',
+    [5] = '##### Five', [6] = '###### Six', [8] = 'bold and italic and strike and code',
     [9] = 'A GitHub ↗ and ▧ alt', [11] = '• first', [12] = '  ◦ second',
     [13] = '    ▪ third', [14] = '☐ open', [15] = '☑ done', [16] = '1. numbered',
     [18] = '│ quote', [19] = '│ more', [20] = '│ │ nested', [22] = ('─'):rep(100),
-    [24] = 'lua', [25] = 'local value = "**raw**"', [26] = 'print(value)',
+    [24] = '', [25] = 'local value = "**raw**"', [26] = 'print(value)',
     [27] = '', [29] = 'Back to text.', [31] = 'Setext', [32] = '',
     [34] = 'ref ↗ and https://example.org↗',
   }
@@ -50,7 +65,7 @@ end
 md.enable()
 vim.cmd('set filetype=markdown')
 redraw()
-eq('lua', screen(24))
+eq('', screen(24))
 eq('', screen(27))
 md.disable()
 
@@ -61,7 +76,7 @@ vim.treesitter.start(buf, 'markdown')
 api.nvim_exec_autocmds('BufWinEnter', { buf = buf })
 redraw()
 eq(false, vim.bo.modifiable)
-eq('lua', screen(24))
+eq('', screen(24))
 eq('', screen(27))
 eq('Back to text.', screen(29))
 md.disable()
@@ -84,17 +99,23 @@ vim.bo.filetype = 'markdown'
 api.nvim_buf_set_lines(0, 0, -1, false, {
   '  ## Header ##', '', '![图](image.png)后面[网站](link)中文', '', '~~~ js title',
   'console.log("*literal*")', '~~~', '', '    **indented**', '', '\\*literal\\*',
+  '', '```sh', 'echo "hello"', '```',
 })
 md.enable()
 redraw()
-eq('  Header', screen(1))
+eq('  ## Header ##', screen(1))
 eq('▧ 图后面网站 ↗中文', screen(3))
-eq('js', screen(5))
+eq('', screen(5))
 eq('console.log("*literal*")', screen(6))
 eq('', screen(7))
 eq('    **indented**', screen(9))
 eq('\\*literal\\*', screen(11))
+eq('', screen(13))
+eq('echo "hello"', screen(14))
+eq('', screen(15))
 md.disable()
+redraw()
+eq('```sh', screen(13))
 
 -- A custom Markdown-compatible filetype may have no native highlighter.
 md.setup({ filetypes = { 'markdown', 'notes' }, symbols = {
@@ -132,7 +153,7 @@ for _ = 1, 12 do
     redraw()
   end
   local top = vim.fn.line('w0')
-  eq('Section ' .. ((top - 1) / 4 + 1), screen(1))
+  eq('## Section ' .. ((top - 1) / 4 + 1), screen(1))
   eq('Text with bold', screen(47))
 end
 md.disable()
@@ -141,6 +162,6 @@ api.nvim_win_set_cursor(0, { 49, 0 })
 vim.cmd('normal! zt')
 md.enable()
 redraw()
-eq('New text', screen(1))
+eq('# New text', screen(1))
 md.disable()
 eq('', vim.v.errmsg)

@@ -72,13 +72,13 @@ vim.keymap.set('n', '<leader>mp', '<cmd>Markdown toggle<cr>', { desc = 'Toggle M
 
 ## Rendering
 
-- Headings use bold text and theme colors. Emphasis, strikethrough and
-  inline code hide their delimiters.
+- Headings keep their `#` markers and the theme's Markdown heading highlights.
+  Emphasis, strikethrough and inline code hide their delimiters.
 - Lists keep their indentation. Nested bullets, task markers, quote bars
   and horizontal rules use Unicode characters.
 - Links show their label and an arrow. Images show a symbol and alt text.
-- Fenced code keeps its language on the opening line and a blank closing
-  line. Code syntax highlighting uses Neovim's active Tree-sitter highlighter
+- Both code fences and the language label are hidden, leaving the two
+  rows in place. Code syntax highlighting uses Neovim's active Tree-sitter highlighter
   and the parser for that language, when available.
 
 The source, line count, folding and `wrap` settings stay intact. Hidden
@@ -123,7 +123,7 @@ vim.api.nvim_set_hl(0, 'MarkdownPreviewBullet', { link = 'Identifier' })
 
 All groups use the `MarkdownPreview` prefix followed by one of
 `Heading1` through `Heading6`, `Bold`, `Italic`, `Strike`, `Code`, `CodeBlock`,
-`Language`, `Bullet`, `Checked`, `Unchecked`, `Quote`, `Rule`, `Link` or `Image`.
+`Bullet`, `Checked`, `Unchecked`, `Quote`, `Rule`, `Link` or `Image`.
 
 ## Development
 
