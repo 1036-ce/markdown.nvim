@@ -77,13 +77,36 @@ vim.keymap.set('n', '<leader>mp', '<cmd>Markdown toggle<cr>', { desc = 'Toggle M
 - Lists keep their indentation. Nested bullets, task markers, quote bars
   and horizontal rules use Unicode characters.
 - Links show their label and an arrow. Images show a symbol and alt text.
+- Pipe tables get a bold header, light borders, and left, center or right
+  alignment from the delimiter row. Column widths use the displayed
+  text, including wide characters and inline formatting.
 - Both code fences and the language label are hidden, leaving the two
   rows in place. Code syntax highlighting uses Neovim's active Tree-sitter highlighter
   and the parser for that language, when available.
 
 The source, line count, folding and `wrap` settings stay intact. Hidden
-characters can change where long lines wrap. Tables keep their source
-layout. There is no math typesetting, diagram rendering or image decoding.
+characters can change where long lines wrap. There is no math typesetting,
+diagram rendering or image decoding.
+
+### Tables
+
+Try `:edit tests/fixtures/tables.md` and `:Markdown toggle` from the project root.
+
+```text
+│ Name  │ Lang │ Count │
+├───────┼──────┼───────┤
+│ 中文  │ Lua  │     2 │
+│ Git ↗ │  sh  │   100 │
+│ A|B   │  no  │     7 │
+│ 🚀    │  Go  │     6 │
+```
+
+Outer pipes are optional. Use `\|` for a literal pipe inside a cell. Short
+rows get empty cells and extra cells expand the table. Tables inside lists
+and quotes retain their indentation. Fenced examples stay literal.
+
+Wide tables keep their full content. With `wrap` enabled, a row can continue
+on the next screen line. Use `:setlocal nowrap` for horizontal scrolling.
 
 ## Configuration
 
@@ -94,6 +117,7 @@ require('markdown').setup({
   enabled = false, -- true opens supported buffers in read-only preview
   filetypes = { 'markdown' },
   headings = true,
+  tables = true,
   code_blocks = true,
   links = true, -- includes images
   checkboxes = true,
@@ -123,7 +147,8 @@ vim.api.nvim_set_hl(0, 'MarkdownPreviewBullet', { link = 'Identifier' })
 
 All groups use the `MarkdownPreview` prefix followed by one of
 `Heading1` through `Heading6`, `Bold`, `Italic`, `Strike`, `Code`, `CodeBlock`,
-`Bullet`, `Checked`, `Unchecked`, `Quote`, `Rule`, `Link` or `Image`.
+`TableHeader`, `TableBorder`, `Bullet`, `Checked`, `Unchecked`, `Quote`, `Rule`,
+`Link` or `Image`.
 
 ## Development
 
@@ -132,6 +157,12 @@ renderer. A decoration provider places ephemeral extmarks over the ranges
 Neovim redraws. It uses the block tree and looks up overlapping inline
 trees by position. Closing the last preview removes the provider and its
 window hooks. There are no polling timers or cursor-movement listeners.
+
+The first visible row of a table triggers a single width calculation for
+the whole table. Widths are cached until its buffer changes or preview
+ends. Only redrawn rows receive borders and padding. Neovim 0.12 needs
+one empty inline extmark per preview buffer to display these temporary
+decorations. The plugin removes it when you disable preview.
 
 Neovim 0.12 normally conceals whole fence lines. To preserve those rows,
 `state.lua` temporarily suspends the two Markdown highlight queries on the
@@ -152,6 +183,9 @@ initial parsing and drawing. Full redraw includes Neovim's parsing and
 highlighting. Provider time measures the plugin's redraw callbacks alone.
 The local targets are under 50 ms for first preview and under 5 ms of
 plugin rendering per frame. Timing varies with the machine and document.
+Additional runs measure first preview and cached redraws for tables with
+1,000 and 10,000 data rows. Very large tables can exceed the first-preview
+target because the widest cell may be far outside the viewport.
 
 ## License
 

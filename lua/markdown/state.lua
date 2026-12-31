@@ -132,6 +132,9 @@ function M.enable(buf)
     windows = {},
     modifiable = vim.bo[buf].modifiable,
   }
+  if config.options.tables then
+    render.init_tables(buf)
+  end
   vim.bo[buf].modifiable = false
   sync_windows()
   api.nvim__redraw({ buf = buf, valid = false })
@@ -144,6 +147,7 @@ function M.disable(buf)
     return
   end
   M.active[buf] = nil
+  render.clear(buf)
   for win in pairs(state.windows) do
     if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then
       restore(state, win)

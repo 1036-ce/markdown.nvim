@@ -14,7 +14,7 @@ local function elapsed(t) return (now() - t) / 1e6 end
 -- highlighting, scrolling and the rest of the screen redraw.
 local register = api.nvim_set_decoration_provider
 local cost = 0
-api.nvim_set_decoration_provider = function(ns, callbacks)
+local function instrument(ns, callbacks)
   if ns == api.nvim_get_namespaces()['markdown.preview'] then
     for name, callback in pairs(callbacks) do
       callbacks[name] = function(...)
@@ -27,6 +27,7 @@ api.nvim_set_decoration_provider = function(ns, callbacks)
   end
   return register(ns, callbacks)
 end
+api.nvim_set_decoration_provider = instrument
 local start = now()
 vim.cmd('Markdown enable')
 api.nvim_set_decoration_provider = register
@@ -56,3 +57,35 @@ print(('10k lines, 100x50, first preview %.2f ms'):format(first))
 report('Full redraw', frames)
 report('Preview provider', provider)
 vim.cmd('Markdown disable')
+
+for _, size in ipairs({ 1000, 10000 }) do
+  vim.cmd('enew')
+  local rows = { '| ID | 名称 | Score |', '| ---: | :--- | :---: |' }
+  for i = 1, size do
+    rows[#rows + 1] = ('| %d | item%d | %d |'):format(i, i, i)
+  end
+  api.nvim_buf_set_lines(0, 0, -1, false, rows)
+  vim.bo.filetype = 'markdown'
+  api.nvim_set_decoration_provider = instrument
+  cost, start = 0, now()
+  vim.cmd('Markdown enable')
+  api.nvim_set_decoration_provider = register
+  redraw()
+  local total, initial = elapsed(start), cost
+  local width = vim.fn.strdisplaywidth(screen(1))
+  assert(screen(1):match('^│ +ID '))
+  local cached = {}
+  for i = 1, 100 do
+    local row = math.floor(i * (size - 50) / 100)
+    cost = 0
+    api.nvim_win_set_cursor(0, { row, 0 })
+    vim.cmd('normal! zt')
+    redraw()
+    cached[i] = cost
+    eq(width, vim.fn.strdisplaywidth(screen(1)))
+    assert(screen(1):find('item' .. (row - 2) .. ' ', 1, true))
+  end
+  print(('%d table rows, first preview %.2f ms, provider %.2f ms'):format(size, total, initial))
+  report('Cached table provider', cached)
+  vim.cmd('Markdown disable')
+end

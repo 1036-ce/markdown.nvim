@@ -7,6 +7,7 @@ local M = {}
 local blocks = ts.query.parse('markdown', [[
   (atx_heading) @heading
   (setext_heading) @setext
+  [(pipe_table) (ERROR)] @table
   [(list_marker_minus) (list_marker_plus) (list_marker_star)
    (list_marker_dot) (list_marker_parenthesis)] @list
   [(block_quote_marker) (block_continuation)] @quote
@@ -26,6 +27,14 @@ local inlines = ts.query.parse('markdown_inline', [[
 ]])
 
 local function mark(ctx, row, col, erow, ecol, group, extra)
+  -- Use the same conceal rules for measuring inline Markdown inside cells.
+  if ctx.measure then
+    if extra and extra.conceal then
+      ctx.measure = ctx.measure - vim.fn.strdisplaywidth(ctx.buf:sub(col + 1, ecol))
+        + vim.fn.strdisplaywidth(extra.conceal)
+    end
+    return
+  end
   local opts = extra or {}
   opts.ephemeral = true
   opts.priority = opts.priority or 150
@@ -83,6 +92,8 @@ local function block(ctx, name, node)
     local row, col, _, last = underline:range()
     mark(ctx, r, c, row, 0, 'Heading' .. (underline:type() == 'setext_h1_underline' and 1 or 2))
     replace(ctx, row, col, last)
+  elseif name == 'table' and opts.tables then
+    require('markdown.table').draw(ctx, node, mark)
   elseif name == 'list' then
     list(ctx, node, r, c, ec)
   elseif name == 'quote' and ec > c then
@@ -151,7 +162,15 @@ local function capture(ctx, tree, query, handler, first, last)
   end
 end
 
+local function measure_inline(text)
+  local ctx = { buf = text, measure = vim.fn.strdisplaywidth(text) }
+  local tree = ts.get_string_parser(text, 'markdown_inline'):parse()[1]
+  capture(ctx, tree, inlines, inline, 0, 1)
+  return ctx.measure
+end
+
 local function draw(ctx, first, last)
+  ctx.first, ctx.last = first, last
   capture(ctx, ctx.parser:trees()[1], blocks, block, first, last)
   local child = ctx.parser:children().markdown_inline
   if not child then
@@ -178,6 +197,16 @@ local function draw(ctx, first, last)
   end
 end
 
+function M.init_tables(buf)
+  -- Neovim 0.12 skips ephemeral inline text unless the buffer has a
+  -- persistent inline mark. This empty anchor occupies no screen cells.
+  api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_text = { { '' } }, virt_text_pos = 'inline' })
+end
+
+function M.clear(buf)
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+end
+
 function M.start(active)
   local ctx
   api.nvim_set_decoration_provider(ns, {
@@ -195,11 +224,16 @@ function M.start(active)
       ctx = {
         buf = buf,
         parser = state.parser,
+        state = state,
+        cell_width = measure_inline,
         width = api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff,
       }
     end,
     on_range = function(_, _, _, first, _, last, col)
       draw(ctx, first, last + (col > 0 and 1 or 0))
+    end,
+    on_end = function()
+      ctx = nil
     end,
   })
 end

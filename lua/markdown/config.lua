@@ -2,6 +2,7 @@ local defaults = {
   enabled = false,
   filetypes = { 'markdown' },
   headings = true,
+  tables = true,
   code_blocks = true,
   links = true,
   checkboxes = true,

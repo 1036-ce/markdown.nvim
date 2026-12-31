@@ -17,12 +17,14 @@ function M.setup()
   local bg = color('CursorLine').bg or color('Visual').bg
   define('Code', { bg = bg, fg = color('String').fg })
   define('CodeBlock', { bg = bg })
+  define('TableHeader', { fg = color('Title').fg, bold = true })
   define('Bold', { bold = true })
   define('Italic', { italic = true })
   define('Strike', { strikethrough = true })
   for name, link in pairs({
     Bullet = 'Special', Checked = 'DiagnosticOk', Unchecked = 'Comment',
     Quote = 'Comment', Rule = 'Comment',
+    TableBorder = 'Comment',
     Link = 'Underlined', Image = 'Special',
   }) do
     define(name, { link = link })
