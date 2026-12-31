@@ -37,7 +37,8 @@ end
 
 -- Reuse the inline renderer's byte ranges so hidden URLs and delimiters
 -- take no space and styles follow their text across line breaks.
-local function characters(ctx, value, base)
+local function characters(ctx, value, base, offset)
+  local raw = value
   value = value:gsub('\\|', '|'):gsub('\t', ' ')
   local replace, styles = {}, {}
   if value:find('[`*_~%[<]') then
@@ -55,9 +56,12 @@ local function characters(ctx, value, base)
       end
     end
   end
-  local chars, pos, skip = {}, 1, 0
+  local chars, pos, skip, escaped = {}, 1, 0, 0
   for _, glyph in ipairs(vim.fn.split(value, [[\zs]])) do
     local at = pos
+    if offset and glyph == '|' and raw:sub(at + escaped, at + escaped) == '\\' then
+      escaped = escaped + 1
+    end
     pos = pos + #glyph
     if at > skip then
       if replace[at] then
@@ -65,7 +69,7 @@ local function characters(ctx, value, base)
       end
       if glyph ~= '' then
         local width = #glyph == 1 and 1 or vim.fn.strdisplaywidth(glyph)
-        chars[#chars + 1] = { glyph, styles[at] or base, width }
+        chars[#chars + 1] = { glyph, styles[at] or base, width, offset and offset + at + escaped - 1 }
       end
     end
   end
@@ -88,10 +92,13 @@ local function wrap(chars, width)
     elseif chars[stop] and chars[stop][1] ~= ' ' and space and space > start then
       stop = space
     end
-    local line = { width = 0 }
+    local line = { width = 0, points = chars[start][4] and {} }
     local run = {}
     for i = start, stop - 1 do
       local ch = chars[i]
+      if line.points then
+        line.points[#line.points + 1] = { text = ch[1], byte = ch[4], x = line.width }
+      end
       run[#run + 1] = ch[1]
       line.width = line.width + ch[3]
       if i == stop - 1 or chars[i + 1][2] ~= ch[2] then
@@ -108,7 +115,7 @@ local function wrap(chars, width)
   return lines
 end
 
-local function compose(ctx, fit, row, text, cells, separate)
+local function compose(ctx, fit, row, text, cells, separate, positions)
   local height = 1
   local layout = fit.layout
   local prefix = text:sub(1, layout.prefix):gsub('>', require('markdown.config').options.symbols.quote)
@@ -119,7 +126,8 @@ local function compose(ctx, fit, row, text, cells, separate)
   if not delimiter then
     for i, width in ipairs(fit.widths) do
       local value = cells[i] and cells[i].text or ''
-      columns[i] = wrap(characters(ctx, value, base), width)
+      local offset = positions and cells[i] and cells[i].col
+      columns[i] = wrap(characters(ctx, value, base, offset), width)
       height = math.max(height, #columns[i])
     end
   end
@@ -127,11 +135,22 @@ local function compose(ctx, fit, row, text, cells, separate)
     local rule = delimiter or j > height
     local line = { { prefix .. (rule and fit.rule or '│'), border } }
     if not rule then
+      local x = vim.fn.strdisplaywidth(prefix) + 1
+      if positions then
+        positions[j] = {}
+      end
       for i, width in ipairs(fit.widths) do
         local part = columns[i][j]
         local slack = width - (part and part.width or 0)
         local align = layout.align[i]
         local left = align == 'right' and slack or align == 'center' and math.floor(slack / 2) or 0
+        if positions and part then
+          for _, point in ipairs(part.points) do
+            point.x = point.x + x + fit.pad + left
+            positions[j][#positions[j] + 1] = point
+          end
+        end
+        x = x + width + fit.pad * 2 + 1
         line[#line + 1] = { (' '):rep(fit.pad + left), 'Normal' }
         if part then
           vim.list_extend(line, part)
@@ -146,6 +165,15 @@ local function compose(ctx, fit, row, text, cells, separate)
     lines[j] = line
   end
   return lines, height
+end
+
+function M.positions(ctx, fit, row, text, cells, projected)
+  local positions = { projected = not not projected }
+  compose(ctx, fit, row, text, cells, false, positions)
+  if #positions[1] == 0 then
+    positions[1][1] = { text = '', byte = 0, x = fit.layout.prefix + #fit.layout.indent + 1 }
+  end
+  return positions
 end
 
 -- Give cell continuations real screen positions. Virtual lines alone
@@ -245,8 +273,7 @@ function M.flush(ctx)
   end
   view.anchors = {}
   local function place(row, opts)
-    -- A preceding row can already have continuations and a divider at
-    -- column zero. Anchor after them so insertion order cannot swap lines.
+    -- Keep each group after the preceding row's own divider.
     local col = opts.virt_lines and not opts.virt_lines_above and -1 or 0
     local id = api.nvim_buf_set_extmark(ctx.buf, view.ns, row, col, opts)
     table.insert(view.anchors, id)
@@ -260,15 +287,21 @@ function M.flush(ctx)
   for first, source in pairs(view.compact) do
     if not view.compact[first - 1] then
       local lines, row = {}, first
+      local group = {}
       while view.compact[row] do
+        view.compact[row].group = group
+        view.compact[row].offset = #lines
         vim.list_extend(lines, view.compact[row].lines)
         row = row + 1
       end
       -- A long run needs a real screen position to scroll through. At
       -- EOF there may also be no visible neighbor on either side.
-      if source.native <= #lines or (first == ctx.first and row == count) then
-        local anchor = first
-        if source.native > #lines then
+      local focus = view.focus
+      local active = focus and focus >= first and focus < row
+          and (view.compact[focus].native <= #lines or row == count)
+      if active or source.native <= #lines or (first == ctx.first and row == count) then
+        local anchor = active and focus or first
+        if not active and source.native > #lines then
           for i = first + 1, row - 1 do
             if view.compact[i].native < view.compact[anchor].native then
               anchor = i
@@ -276,11 +309,20 @@ function M.flush(ctx)
           end
         end
         local target = view.compact[anchor]
+        -- Keep the active cell on a native screen line, with earlier rows
+        -- above the anchor. The displayed text and total height stay fixed.
+        local before = math.max(0, math.min(target.offset, #lines - target.native))
+        group.anchor, group.offset = anchor, -before
+        if before > 0 then
+          place(anchor, { virt_lines = vim.list_slice(lines, 1, before), virt_lines_above = true })
+          lines = vim.list_slice(lines, before + 1)
+        end
         hide(first, anchor)
         paint(ctx, anchor, target.bytes, lines, target.native, nil, view.anchors)
         hide(anchor + 1, row)
       else
-        local above = first == ctx.first
+        local above = row < count
+        group.anchor, group.offset = row, -#lines
         place(above and row or first - 1, { virt_lines = lines, virt_lines_above = above })
         hide(first, row)
       end

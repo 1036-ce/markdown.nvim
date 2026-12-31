@@ -64,7 +64,20 @@ Disable preview before editing. The plugin restores the original
 `modifiable`, `conceallevel`, and `concealcursor` settings. If your existing
 configuration conceals markup, that behavior returns too.
 
-No mappings are installed. An optional mapping for your `init.lua` is
+### Navigation
+
+In preview, these buffer-local Normal and Visual mode mappings follow
+the displayed text. Counts work, so `3j` moves down three text rows.
+
+| Keys | Movement |
+| --- | --- |
+| `h`, `l`, left and right arrows | Move by visible character, skipping hidden markup and table borders. |
+| `j`, `k`, `gj`, `gk`, up and down arrows | Move by screen row, including cell continuations. Skip dividers and hidden fences. |
+| `w`, `b`, `e` | Move to the next word, previous word or word end in the displayed text. |
+| `0`, `$` | Move to the first or last visible character of the current screen row. |
+
+The plugin restores previous mappings when preview ends. You can add a
+toggle mapping to your `init.lua` with
 
 ```lua
 vim.keymap.set('n', '<leader>mp', '<cmd>Markdown toggle<cr>', { desc = 'Toggle Markdown preview' })
@@ -136,10 +149,12 @@ delimiters and extra padding around cells take no space.
 │ 2  │     字     │ site ↗     │  3 │
 ```
 
-Use `gj` and `gk` to move by screen line. The cursor and selections still
-refer to the original Markdown. When hidden markup would create extra
-screen lines, the preview can display several rows as virtual lines on a
-shared anchor. The cursor may land on a neighboring row in these groups.
+Wrapped cells can place the cursor beyond the original line's end.
+Preview temporarily uses window-local `virtualedit=all` for those
+positions and restores the source position when you leave preview.
+Selections and operators still act on the Markdown buffer, so copied
+ranges can differ from the displayed text in wrapped tables.
+
 Use `:setlocal nowrap` to keep natural column widths and scroll horizontally.
 If even the borders and minimum cell widths cannot fit, the table falls
 back to the window's normal overflow behavior.
@@ -197,11 +212,11 @@ window hooks. There are no polling timers or cursor-movement listeners.
 
 The first visible row of a table triggers a single width calculation for
 the whole table. Widths are cached until its buffer changes or preview
-ends. Short rows use temporary decorations with one empty inline extmark
-per preview buffer. For rows that may wrap, the plugin keeps window-scoped
-layout marks near the viewport so Neovim can calculate line heights and
-horizontal scroll offsets before drawing. Leaving preview clears all table
-marks.
+ends. Window-scoped layout marks near the viewport let Neovim account
+for borders, padding and wrapped rows when positioning the cursor.
+Navigation reuses the renderer's conceal rules and cell layout to map
+visible characters to source bytes on demand. Leaving preview clears the
+layout marks and the window's cached cursor positions.
 
 Neovim 0.12 normally conceals whole fence lines. To preserve those rows,
 `state.lua` temporarily suspends the two Markdown highlight queries on the

@@ -5,6 +5,7 @@ local ok, err = xpcall(function()
     dofile('tests/state_spec.lua')
     dofile('tests/render_spec.lua')
     dofile('tests/table_spec.lua')
+    dofile('tests/motion_spec.lua')
     print('All Markdown preview tests passed')
   end
 end, debug.traceback)

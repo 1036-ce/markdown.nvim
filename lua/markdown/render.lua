@@ -28,6 +28,17 @@ local inlines = ts.query.parse('markdown_inline', [[
 ]])
 
 local function mark(ctx, row, col, erow, ecol, group, extra)
+  if ctx.conceals then
+    local at = ctx.row
+    if extra and extra.conceal and row <= at and at <= erow then
+      local start = row == at and col or 0
+      local finish = erow == at and ecol or #ctx.text
+      if finish > start then
+        ctx.conceals[start] = { finish, row == at and extra.conceal or '' }
+      end
+    end
+    return
+  end
   -- Use the same conceal rules for measuring inline Markdown inside cells.
   if ctx.measure then
     if ctx.spans then
@@ -201,6 +212,25 @@ local function draw(ctx, first, last)
   end
 end
 
+-- Collect the same decorations as a redraw, including for a destination
+-- outside the viewport. Never install extmarks from a motion.
+function M.positions(ctx, row, text)
+  ctx.parser:parse({ row, row + 1 })
+  ctx.cell_width = measure_inline
+  if config.options.tables then
+    local tree = ctx.parser:trees()[1]
+    for _, node in tables:iter_captures(tree:root(), ctx.buf, row, row + 1) do
+      local lines = require('markdown.table').positions(ctx, node, row, text)
+      if lines then
+        return lines
+      end
+    end
+  end
+  ctx.row, ctx.text, ctx.conceals = row, text, {}
+  draw(ctx, row, row + 1)
+  return nil, ctx.conceals
+end
+
 function M.init_tables(buf)
   -- Neovim 0.12 skips ephemeral inline text unless the buffer has a
   -- persistent inline mark. This empty anchor occupies no screen cells.
@@ -248,7 +278,7 @@ function M.start(active)
         end
         if tree then
           for _, node in tables:iter_captures(tree:root(), buf, top, ctx.last) do
-            require('markdown.table').draw(ctx, node, mark)
+            require('markdown.table').draw(ctx, node)
           end
         end
         if ctx.view then

@@ -2,6 +2,7 @@ local api = vim.api
 local config = require('markdown.config')
 local render = require('markdown.render')
 local highlight = require('markdown.highlight')
+local motion = require('markdown.motion')
 local M = { active = {} }
 local group
 
@@ -34,6 +35,7 @@ local function restore(state, win)
     state.windows[win] = nil
     if api.nvim_win_is_valid(win) then
       local wo = vim.wo[win][0]
+      motion.restore(win, state)
       wo.conceallevel, wo.concealcursor = saved.level, saved.cursor
     end
   end
@@ -48,6 +50,14 @@ local function attach(win, state, parent)
   -- A new split inherits preview options from its parent.
   if original.level == 2 and original.cursor == 'nvic' then
     original = state.windows[parent] or original
+  end
+  local cursor = state.cursors[parent]
+  if cursor and cursor.virtualedit and wo.virtualedit == 'all' then
+    -- A split inherits the parent's temporary virtual columns, too.
+    wo.virtualedit = cursor.virtualedit
+    if api.nvim_win_get_cursor(win)[1] == cursor.row + 1 then
+      api.nvim_win_set_cursor(win, { cursor.row + 1, cursor.byte })
+    end
   end
   state.windows[win] = original
   wo.conceallevel, wo.concealcursor = 2, 'nvic'
@@ -104,6 +114,7 @@ local function start()
   on('WinClosed', function(ev)
     for _, state in pairs(M.active) do
       state.windows[tonumber(ev.match)] = nil
+      state.cursors[tonumber(ev.match)] = nil
     end
   end)
   on({ 'BufUnload', 'FileType' }, function(ev)
@@ -130,11 +141,13 @@ function M.enable(buf)
   M.active[buf] = {
     parser = parser,
     windows = {},
+    tables = {},
     modifiable = vim.bo[buf].modifiable,
   }
   if config.options.tables then
     render.init_tables(buf)
   end
+  motion.attach(buf, M.active[buf])
   vim.bo[buf].modifiable = false
   sync_windows()
   api.nvim__redraw({ buf = buf, valid = false })
@@ -147,6 +160,7 @@ function M.disable(buf)
     return
   end
   M.active[buf] = nil
+  motion.detach(buf, state)
   render.clear(buf, state)
   for win in pairs(state.windows) do
     if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then

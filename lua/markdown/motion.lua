@@ -1,0 +1,342 @@
+local api, fn = vim.api, vim.fn
+local render = require('markdown.render')
+local M = {}
+
+-- Points have a source byte (for yanks and leaving preview) and a screen
+-- column (for vertical motions). A source line may have zero or many rows.
+local function prose(ctx, row, text, conceals)
+  if text == '' then
+    return { { { byte = 0, x = 0, text = '' } } }
+  end
+  local lines, line, byte, skip, x = {}, {}, 0, 0, 0
+  local boundary = ctx.width
+  local length = fn.virtcol({ row + 1, #text })
+  local function next_byte()
+    if not ctx.wrap or length <= boundary then
+      return math.huge
+    end
+    local col = fn.virtcol2col(ctx.win, row + 1, boundary + 1)
+    boundary = boundary + ctx.width
+    return col > 0 and col - 1 or math.huge
+  end
+  local stop = next_byte()
+  for _, glyph in ipairs(fn.split(text, [[\zs]])) do
+    if byte >= stop then
+      if #line > 0 then
+        lines[#lines + 1] = line
+      end
+      line, x, stop = {}, 0, next_byte()
+    end
+    if byte >= skip then
+      local visible = glyph
+      if conceals[byte] then
+        skip, visible = unpack(conceals[byte])
+      end
+      if visible ~= '' then
+        line[#line + 1] = { byte = byte, x = x, text = visible }
+        x = x + fn.strdisplaywidth(visible, x)
+      end
+    end
+    byte = byte + #glyph
+  end
+  if #line > 0 then
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+local function read(ctx, row)
+  local text = api.nvim_buf_get_lines(ctx.buf, row, row + 1, false)[1]
+  local positions, conceals = render.positions(ctx, row, text)
+  return positions or prose(ctx, row, text, conceals)
+end
+
+local function locate(lines, byte)
+  local best, sub, index = math.huge, 1, 1
+  for n, line in ipairs(lines) do
+    for i, p in ipairs(line) do
+      local distance = math.abs(byte - p.byte)
+      if distance < best then
+        best, sub, index = distance, n, i
+      end
+    end
+  end
+  return sub, index
+end
+
+local function point(pos)
+  return pos.lines[pos.sub][pos.index]
+end
+
+local function step_line(ctx, pos, dir)
+  local row, lines, sub = pos.row, pos.lines, pos.sub + dir
+  while not lines[sub] do
+    row = row + dir
+    if row < 0 or row >= ctx.count then
+      return false
+    end
+    local fold = fn.foldclosed(row + 1)
+    if fold >= 0 then
+      if dir > 0 and fold < row + 1 then
+        row = fn.foldclosedend(row + 1)
+        if row >= ctx.count then return false end
+      else
+        row = fold - 1
+      end
+    end
+    lines = read(ctx, row)
+    sub = dir > 0 and 1 or #lines
+  end
+  pos.row, pos.lines, pos.sub = row, lines, sub
+  pos.index = dir > 0 and 1 or #lines[sub]
+  return true
+end
+
+local function vertical(ctx, pos, dir, goal)
+  if not step_line(ctx, pos, dir) then return false end
+  local best = math.huge
+  for i, p in ipairs(pos.lines[pos.sub]) do
+    local distance = math.abs(p.x - goal)
+    if distance < best then
+      best, pos.index = distance, i
+    end
+  end
+  return true
+end
+
+local function word_boundary(pos, dir)
+  local p = point(pos)
+  local neighbor = pos.lines[pos.sub][pos.index + dir]
+  if neighbor then
+    local left, right = p, neighbor
+    if dir < 0 then left, right = neighbor, p end
+    -- Padding and borders separate adjacent cells, even for two words
+    -- of the same character class.
+    if left.x + fn.strdisplaywidth(left.text) < right.x then return true end
+  else
+    local adjacent = pos.lines[pos.sub + dir]
+    if not adjacent then return true end
+    neighbor = adjacent[dir < 0 and #adjacent or 1]
+    -- A hard wrap in the middle of one long word isn't a word break.
+    local left, right = p, neighbor
+    if dir < 0 then left, right = neighbor, p end
+    if left.byte + #left.text ~= right.byte then return true end
+  end
+  return fn.charclass(p.text) ~= fn.charclass(neighbor.text)
+end
+
+local function word(ctx, pos, key)
+  local dir = key == 'b' and -1 or 1
+  while true do
+    local line = pos.lines[pos.sub]
+    if line[pos.index + dir] then
+      pos.index = pos.index + dir
+    elseif not step_line(ctx, pos, dir) then
+      return false
+    end
+    local p = point(pos)
+    if p.text == '' then
+      if key ~= 'e' then return true end
+    elseif fn.charclass(p.text) ~= 0 and word_boundary(pos, key == 'e' and 1 or -1) then
+      return true
+    end
+  end
+end
+
+local function current(win, last)
+  if not last then return false end
+  local cur = fn.getcurpos(win)
+  return cur[2] == last.row + 1 and cur[3] == last.col and cur[4] == last.off
+end
+
+function M.restore(win, state)
+  local last = state.cursors[win]
+  state.cursors[win] = nil
+  if last and last.virtualedit then
+    local same = current(win, last)
+    vim.wo[win][0].virtualedit = last.virtualedit
+    if same then
+      api.nvim_win_set_cursor(win, { last.row + 1, last.byte })
+    end
+  end
+end
+
+-- Compact rows may be attached to a neighbor, above or below its source.
+-- Find the first screen line of this row using the renderer's own anchor.
+local function compact_offset(ctx, row)
+  local view = ctx.state.table_views and ctx.state.table_views[ctx.win]
+  local data = view and view.compact[row]
+  if not data then return 0 end
+  local group = data.group
+  if group.anchor == row then
+    return data.offset + group.offset
+  end
+  if group.anchor >= ctx.count then return 0 end
+  local start = fn.screenpos(ctx.win, group.anchor + 1, 1).row
+  if start == 0 then return 0 end
+  return math.max(0, start + group.offset + data.offset - fn.win_screenpos(ctx.win)[1] + 1 - fn.winline())
+end
+
+local function screen_column(ctx, row, column)
+  vim.cmd.normal({ args = { column .. '|' }, bang = true })
+  -- A double-width *source* glyph can straddle two different overlay
+  -- characters. Give its second cell a cursor stop underneath the overlay.
+  local range = fn.virtcol('.', true)
+  if range[1] + 1 ~= column or range[2] ~= column then return end
+  local col = fn.col('.') - 1
+  local glyph = fn.strcharpart(fn.getline('.'):sub(col + 1), 0, 1, true)
+  if #glyph <= 1 or fn.strdisplaywidth(glyph) ~= 2 then return end
+  local view = ctx.state.table_views[ctx.win]
+  view.adjust = api.nvim_buf_set_extmark(ctx.buf, view.ns, row, col, {
+    end_col = col + #glyph, conceal = ' ', priority = 300,
+  })
+  vim.cmd.normal({ args = { (column + 1) .. '|' }, bang = true })
+end
+
+local function place(ctx, pos, goal)
+  local win, state, p = ctx.win, ctx.state, point(pos)
+  local last = state.cursors[win]
+  local view = state.table_views and state.table_views[win]
+  if view and view.adjust then
+    api.nvim_buf_del_extmark(ctx.buf, view.ns, view.adjust)
+    view.adjust = nil
+  end
+  local saved = last and last.virtualedit
+  if pos.lines.projected then
+    -- Overlay text can extend past EOL or have a different column order.
+    -- Use the window's native virtual columns to place the real cursor.
+    if not saved then
+      saved = vim.wo[win][0].virtualedit
+      vim.wo[win][0].virtualedit = 'all'
+    end
+    api.nvim_win_set_cursor(win, { pos.row + 1, 0 })
+    if view and view.focus ~= pos.row then
+      view.focus = pos.row
+      if view.compact[pos.row] then
+        view.dirty = true
+        api.nvim__redraw({ win = win, valid = false })
+      end
+    end
+    if not view or not view.rows[pos.row] or view.compact[pos.row] then
+      vim.cmd('redraw')
+    end
+    local offset = compact_offset(ctx, pos.row)
+    local column = (offset + pos.sub - 1) * ctx.width + p.x + 1
+    screen_column(ctx, pos.row, column)
+  else
+    if saved then
+      vim.wo[win][0].virtualedit = saved
+      saved = nil
+    end
+    api.nvim_win_set_cursor(win, { pos.row + 1, p.byte })
+  end
+  local cur = fn.getcurpos()
+  state.cursors[win] = {
+    row = pos.row, col = cur[3], off = cur[4], byte = p.byte, goal = goal,
+    virtualedit = saved, lines = pos.lines, sub = pos.sub, index = pos.index,
+    width = ctx.width, wrap = ctx.wrap, tick = ctx.tick,
+  }
+end
+
+local function move(buf, state, key)
+  local win = api.nvim_get_current_win()
+  local ctx = {
+    buf = buf, win = win, state = state, parser = state.parser,
+    count = api.nvim_buf_line_count(buf), wrap = vim.wo[win].wrap,
+    width = math.max(1, api.nvim_win_get_width(win) - fn.getwininfo(win)[1].textoff),
+  }
+  local last = state.cursors[win]
+  local cursor = api.nvim_win_get_cursor(win)
+  local row, byte = cursor[1] - 1, cursor[2]
+  local goal, lines
+  ctx.tick = api.nvim_buf_get_changedtick(buf)
+  if current(win, last) then
+    byte, goal = last.byte, last.goal
+    if last.width == ctx.width and last.wrap == ctx.wrap and last.tick == ctx.tick then
+      lines = last.lines
+    end
+  end
+  lines = lines or read(ctx, row)
+  local pos = { row = row, lines = lines }
+  if last and lines == last.lines then
+    pos.sub, pos.index = last.sub, last.index
+  else
+    pos.sub, pos.index = locate(lines, byte)
+  end
+  local count = vim.v.count1
+  if #lines == 0 then
+    local backward = key == 'k' or key == 'b' or key == 'h'
+    if not step_line(ctx, pos, backward and -1 or 1) then return end
+    count = count - 1
+  end
+  if key == 'j' or key == 'k' then
+    goal = goal or point(pos).x
+    for _ = 1, count do
+      if not vertical(ctx, pos, key == 'j' and 1 or -1, goal) then break end
+    end
+  else
+    goal = nil
+    if key == '0' then
+      pos.index = 1
+    elseif key == '$' then
+      for _ = 2, count do
+        if not step_line(ctx, pos, 1) then break end
+      end
+      pos.index = #pos.lines[pos.sub]
+    elseif key == 'h' or key == 'l' then
+      local dir = key == 'h' and -1 or 1
+      for _ = 1, count do
+        if pos.lines[pos.sub][pos.index + dir] then
+          pos.index = pos.index + dir
+        elseif pos.lines[pos.sub + dir] then
+          step_line(ctx, pos, dir)
+        else
+          break
+        end
+      end
+    else
+      for _ = 1, count do
+        if not word(ctx, pos, key) then break end
+      end
+    end
+  end
+  place(ctx, pos, goal)
+end
+
+local keys = {
+  h = 'h', j = 'j', k = 'k', l = 'l', w = 'w', b = 'b', e = 'e', ['0'] = '0', ['$'] = '$',
+  gj = 'j', gk = 'k', ['<Left>'] = 'h', ['<Down>'] = 'j', ['<Up>'] = 'k', ['<Right>'] = 'l',
+}
+
+function M.attach(buf, state)
+  state.cursors, state.maps = {}, {}
+  for _, mode in ipairs({ 'n', 'x' }) do
+    local existing = {}
+    for _, map in ipairs(api.nvim_buf_get_keymap(buf, mode)) do
+      existing[map.lhs] = map
+    end
+    for key, motion in pairs(keys) do
+      local function callback()
+        move(buf, state, motion)
+      end
+      state.maps[#state.maps + 1] = { mode, key, existing[key], callback }
+      vim.keymap.set(mode, key, callback, { buffer = buf, silent = true, desc = 'Markdown preview ' .. key })
+    end
+  end
+end
+
+function M.detach(buf, state)
+  api.nvim_buf_call(buf, function()
+    for _, entry in ipairs(state.maps) do
+      local mode, key, original, callback = unpack(entry, 1, 4)
+      if fn.maparg(key, mode, false, true).callback == callback then
+        vim.keymap.del(mode, key, { buffer = buf })
+        if original then
+          fn.mapset(mode, false, original)
+        end
+      end
+    end
+  end)
+end
+
+return M

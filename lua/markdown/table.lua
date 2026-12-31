@@ -191,13 +191,12 @@ local function layout_table(ctx, node)
   return layout
 end
 
-local function draw_inline(ctx, layout, mark, row, text)
+local function draw_inline(ctx, layout, row, text)
   -- Replace gaps only. The actual cell text remains selectable and receives
   -- the same inline highlights and conceals as a normal paragraph.
   local pos = layout.prefix
-  -- The original line and inserted text both contribute to wrap decisions.
-  -- Short rows can keep using temporary marks. For rows that may wrap,
-  -- Neovim needs persistent inline marks to compute heights and scroll offsets.
+  -- Neovim needs persistent inline marks to include the table borders
+  -- and padding when positioning the cursor and measuring screen rows.
   local free = ctx.width - vim.fn.strdisplaywidth(text)
   local wide = layout.width > free
   local check = wide and ctx.view.wrap and layout.width <= ctx.width
@@ -205,10 +204,6 @@ local function draw_inline(ctx, layout, mark, row, text)
     return false
   end
   local function decorate(start, finish, group, opts)
-    if not wide then
-      mark(ctx, row, start, row, finish, group, opts)
-      return
-    end
     opts.end_col, opts.priority = finish, opts.priority or 150
     opts.hl_group = group and 'MarkdownPreview' .. group
     api.nvim_buf_set_extmark(ctx.buf, ctx.view.ns, row, start, opts)
@@ -275,7 +270,7 @@ local function draw_inline(ctx, layout, mark, row, text)
   return true
 end
 
-function M.draw(ctx, node, mark)
+local function get_layout(ctx, node)
   if node:type() == 'ERROR' then
     local row = node:start()
     if row == 0 or row > ctx.first or not node:parent() or node:parent():type() == 'ERROR' then
@@ -287,14 +282,45 @@ function M.draw(ctx, node, mark)
     end
   end
   local state = ctx.state
-  if not ctx.view then
-    M.prepare(ctx)
-  end
   local start = node:start()
   if state.tables[start] == nil then
     state.tables[start] = layout_table(ctx, node) or false
   end
-  local layout = state.tables[start]
+  return state.tables[start], start
+end
+
+local function natural(layout)
+  return {
+    layout = layout, widths = layout.widths, pad = 1, rule = layout.rule, width = layout.width,
+  }
+end
+
+function M.positions(ctx, node, row, text)
+  ctx.first = row
+  local layout = get_layout(ctx, node)
+  if not layout or row < layout.first or row >= layout.last then
+    return
+  end
+  if row == layout.first + 1 then
+    return {}
+  end
+  local wrap = require('markdown.wrap')
+  local limit = table_limit(ctx.width)
+  local fit
+  if ctx.wrap and layout.width > limit then
+    fit = wrap.fit(layout, limit, ctx.width)
+  end
+  local view = ctx.state.table_views and ctx.state.table_views[ctx.win]
+  local projected = fit or (view and view.rows[row] == 'wrapped')
+      or (ctx.wrap and vim.fn.strdisplaywidth(text) > ctx.width)
+  return wrap.positions(ctx, fit or natural(layout), row, text, cells(text, layout.prefix), projected)
+end
+
+function M.draw(ctx, node)
+  if not ctx.view then
+    M.prepare(ctx)
+  end
+  local layout, start = get_layout(ctx, node)
   if not layout then
     return
   end
@@ -315,22 +341,18 @@ function M.draw(ctx, node, mark)
   local fit = view.fits[start]
   for i, text in ipairs(api.nvim_buf_get_lines(ctx.buf, first, last, false)) do
     local row = first + i - 1
-    local cached = view.rows[row]
-    if not cached or cached == 'rule' then
+    if not view.rows[row] then
       local separate = row > layout.first + 1 and row + 1 < layout.last
-      if fit or not draw_inline(ctx, layout, mark, row, text) then
-        local project = fit or {
-          layout = layout, widths = layout.widths, pad = 1, rule = layout.rule, width = layout.width,
-        }
+      if fit or not draw_inline(ctx, layout, row, text) then
+        local project = fit or natural(layout)
         require('markdown.wrap').draw(ctx, project, row, text, cells(text, layout.prefix), separate)
         view.rows[row] = 'wrapped'
-      elseif separate and not cached then
+      elseif separate then
         local prefix = text:sub(1, layout.prefix):gsub('>', config.options.symbols.quote)
         api.nvim_buf_set_extmark(ctx.buf, view.ns, row, 0, {
           virt_lines = { { { prefix .. layout.indent .. layout.rule, 'MarkdownPreviewTableBorder' } } },
           virt_lines_overflow = 'scroll',
         })
-        view.rows[row] = view.rows[row] or 'rule'
       end
     end
   end
