@@ -1,0 +1,232 @@
+local api = vim.api
+local ts = vim.treesitter
+local config = require('markdown.config')
+local ns = api.nvim_create_namespace('markdown.preview')
+local M = {}
+
+local blocks = ts.query.parse('markdown', [[
+  (atx_heading) @heading
+  (setext_heading) @setext
+  [(list_marker_minus) (list_marker_plus) (list_marker_star)
+   (list_marker_dot) (list_marker_parenthesis)] @list
+  [(block_quote_marker) (block_continuation)] @quote
+  (thematic_break) @rule
+  [(fenced_code_block) (indented_code_block)] @code
+  (fenced_code_block_delimiter) @fence
+]])
+
+local inlines = ts.query.parse('markdown_inline', [[
+  (strong_emphasis) @Bold
+  (emphasis) @Italic
+  (strikethrough) @Strike
+  (code_span) @Code
+  [(emphasis_delimiter) (code_span_delimiter)] @hide
+  [(inline_link) (full_reference_link) (collapsed_reference_link) (image)] @link
+  [(uri_autolink) (email_autolink)] @url
+]])
+
+local function mark(ctx, row, col, erow, ecol, group, extra)
+  local opts = extra or {}
+  opts.ephemeral = true
+  opts.priority = opts.priority or 150
+  opts.end_row, opts.end_col = erow, ecol
+  opts.hl_group = group and 'MarkdownPreview' .. group
+  api.nvim_buf_set_extmark(ctx.buf, ns, row, col, opts)
+end
+
+local function replace(ctx, row, col, finish, text, group)
+  if finish <= col then
+    return
+  end
+  mark(ctx, row, col, row, finish, group, { conceal = text or '' })
+end
+
+local function line(ctx, row)
+  return api.nvim_buf_get_lines(ctx.buf, row, row + 1, false)[1] or ''
+end
+
+local function list(ctx, node, row, col, finish)
+  local opts = config.options
+  local kind = node:type()
+  local task = node:next_named_sibling()
+  if task and task:type():find('^task_list_marker_') then
+    if opts.checkboxes then
+      local checked = task:type() == 'task_list_marker_checked'
+      local _, last = task:end_()
+      replace(ctx, row, col, last, opts.symbols.checkbox[checked and 2 or 1],
+        checked and 'Checked' or 'Unchecked')
+    end
+  elseif kind ~= 'list_marker_dot' and kind ~= 'list_marker_parenthesis' then
+    local depth, parent = 0, node:parent()
+    while parent do
+      if parent:type() == 'list' then
+        depth = depth + 1
+      end
+      parent = parent:parent()
+    end
+    local bullets = opts.symbols.bullets
+    local pos = line(ctx, row):find('[%-%+%*]', col + 1)
+    if pos and pos <= finish then
+      replace(ctx, row, pos - 1, pos, bullets[math.min(depth, #bullets)], 'Bullet')
+    end
+  end
+end
+
+local function block(ctx, name, node)
+  local opts = config.options
+  local r, c, er, ec = node:range()
+  if name == 'heading' and opts.headings then
+    local level = node:named_child(0):type():match('h(%d)')
+    local text = line(ctx, r)
+    local _, after = node:named_child(0):end_()
+    c = after - tonumber(level)
+    local first = text:find('%S', after + 1) or (#text + 1)
+    local last = text:find('%s+#+%s*$', first) or (#text + 1)
+    if text:sub(first):match('^#+%s*$') then
+      last = first
+    end
+    replace(ctx, r, c, first - 1)
+    replace(ctx, r, last - 1, #text)
+    mark(ctx, r, first - 1, r, last - 1, 'Heading' .. level)
+  elseif name == 'setext' and opts.headings then
+    local underline = node:named_child(node:named_child_count() - 1)
+    local row, col, _, last = underline:range()
+    mark(ctx, r, c, row, 0, 'Heading' .. (underline:type() == 'setext_h1_underline' and 1 or 2))
+    replace(ctx, row, col, last)
+  elseif name == 'list' then
+    list(ctx, node, r, c, ec)
+  elseif name == 'quote' and ec > c then
+    for pos in line(ctx, r):sub(c + 1, ec):gmatch('()>') do
+      replace(ctx, r, c + pos - 1, c + pos, opts.symbols.quote, 'Quote')
+    end
+  elseif name == 'rule' then
+    local rule = opts.symbols.rule
+    local width = math.max(1, ctx.width - c)
+    local count = math.floor(width / math.max(1, vim.fn.strdisplaywidth(rule)))
+    mark(ctx, r, c, r, #line(ctx, r), nil, {
+      conceal = '',
+      virt_text = { { rule:rep(count), 'MarkdownPreviewRule' } },
+      virt_text_pos = 'overlay',
+    })
+  elseif name == 'code' and opts.code_blocks then
+    mark(ctx, r, c, er, ec, 'CodeBlock', { hl_eol = true, priority = 80 })
+  elseif name == 'fence' and opts.code_blocks then
+    local info = node:next_named_sibling()
+    local lang = info and info:type() == 'info_string' and info:named_child(0)
+    local text = line(ctx, r)
+    c = text:find('[`~]', c + 1) - 1
+    if lang then
+      local _, first, _, last = lang:range()
+      replace(ctx, r, c, first)
+      mark(ctx, r, first, r, last, 'Language')
+      replace(ctx, r, last, #text)
+    else
+      replace(ctx, r, c, #text)
+    end
+  end
+end
+
+local function inline(ctx, name, node)
+  local r, c, er, ec = node:range()
+  if name == 'hide' then
+    replace(ctx, r, c, ec)
+  elseif name == 'link' or name == 'url' then
+    if not config.options.links then
+      return
+    end
+    local symbols = config.options.symbols
+    local image = node:type() == 'image'
+    local group = image and 'Image' or 'Link'
+    local a, b, x, y = r, c + 1, er, ec - 1
+    if name == 'link' then
+      local label = node:named_child(0)
+      if label and (label:type() == 'link_text' or label:type() == 'image_description') then
+        a, b, x, y = label:range()
+      else
+        b = c + (image and 2 or 1)
+        x, y = r, b
+      end
+    end
+    if image then
+      replace(ctx, r, c, c + 1, symbols.image, group)
+      replace(ctx, r, c + 1, b, ' ', group)
+    else
+      replace(ctx, r, c, b)
+    end
+    mark(ctx, a, b, x, y, group)
+    if not image and name == 'link' then
+      replace(ctx, x, y, y + 1, ' ', group)
+      y = y + 1
+    end
+    mark(ctx, x, y, er, ec, group, { conceal = image and '' or symbols.link })
+  else
+    mark(ctx, r, c, er, ec, name)
+  end
+end
+
+local function capture(ctx, tree, query, handler, first, last)
+  if tree then
+    for id, node in query:iter_captures(tree:root(), ctx.buf, first, last) do
+      handler(ctx, query.captures[id], node)
+    end
+  end
+end
+
+local function draw(ctx, first, last)
+  capture(ctx, ctx.parser:trees()[1], blocks, block, first, last)
+  local child = ctx.parser:children().markdown_inline
+  if not child then
+    return
+  end
+  -- The built-in query produces one ordered region per inline span. Its
+  -- trees are sparse and accumulate as the reader scrolls through the file.
+  local regions, trees = child:included_regions(), child:trees()
+  local lo, hi = 1, #regions + 1
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    local region = regions[mid]
+    if region[#region][4] < first then
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  for i = lo, #regions do
+    if regions[i][1][1] >= last then
+      break
+    end
+    capture(ctx, trees[i], inlines, inline, first, last)
+  end
+end
+
+function M.start(active)
+  local ctx
+  api.nvim_set_decoration_provider(ns, {
+    on_win = function(_, win, buf, top, bottom)
+      local state = active[buf]
+      if not state then
+        return false
+      end
+      local hl = ts.highlighter.active[buf]
+      if not hl or hl.tree ~= state.parser then
+        state.parser:parse({ top, bottom + 1 })
+      elseif hl.parsing then
+        return false
+      end
+      ctx = {
+        buf = buf,
+        parser = state.parser,
+        width = api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff,
+      }
+    end,
+    on_range = function(_, _, _, first, _, last, col)
+      draw(ctx, first, last + (col > 0 and 1 or 0))
+    end,
+  })
+end
+
+function M.stop()
+  api.nvim_set_decoration_provider(ns, {})
+end
+
+return M

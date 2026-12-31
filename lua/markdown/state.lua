@@ -1,0 +1,163 @@
+local api = vim.api
+local config = require('markdown.config')
+local render = require('markdown.render')
+local highlight = require('markdown.highlight')
+local M = { active = {} }
+local group
+
+-- Neovim 0.12's Markdown highlighter conceals entire fence rows. Suspend only
+-- the two Markdown queries on this buffer. Keep the highlighter, its parser,
+-- and injected code languages alive. Never edit the shared query objects.
+local function suspend_markup(buf)
+  local hl = vim.treesitter.highlighter.active[buf]
+  if not hl or hl.tree:lang() ~= 'markdown' then
+    return
+  end
+  local block = hl:get_query('markdown')
+  local inline = hl:get_query('markdown_inline')
+  local b, i, lines = block._query, inline._query, hl._conceal_line
+  block._query, inline._query, hl._conceal_line = nil, nil, false
+  hl._conceal_checked = {}
+  local ns = api.nvim_get_namespaces()['nvim.treesitter.highlighter']
+  if ns then
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  end
+  return function()
+    block._query, inline._query, hl._conceal_line = b, i, lines
+    hl._conceal_checked = {}
+  end
+end
+
+local function restore(state, win)
+  local saved = state.windows[win]
+  if saved then
+    state.windows[win] = nil
+    if api.nvim_win_is_valid(win) then
+      local wo = vim.wo[win][0]
+      wo.conceallevel, wo.concealcursor = saved.level, saved.cursor
+    end
+  end
+end
+
+local function attach(win, state, parent)
+  if state.windows[win] then
+    return
+  end
+  local wo = vim.wo[win][0]
+  local original = { level = wo.conceallevel, cursor = wo.concealcursor }
+  -- A new split inherits preview options from its parent.
+  if original.level == 2 and original.cursor == 'nvic' then
+    original = state.windows[parent] or original
+  end
+  state.windows[win] = original
+  wo.conceallevel, wo.concealcursor = 2, 'nvic'
+end
+
+-- FileType handlers can start or replace the highlighter after enable().
+local function sync_highlighter(buf, state)
+  local hl = vim.treesitter.highlighter.active[buf]
+  if hl ~= state.highlighter then
+    if state.resume then
+      state.resume()
+    end
+    state.highlighter = hl
+    state.resume = suspend_markup(buf)
+  end
+end
+
+local function sync_windows()
+  for _, win in ipairs(api.nvim_list_wins()) do
+    local buf = api.nvim_win_get_buf(win)
+    local state = M.active[buf]
+    if state then
+      sync_highlighter(buf, state)
+      attach(win, state)
+    end
+  end
+end
+
+local function start()
+  highlight.setup()
+  render.start(M.active)
+  group = api.nvim_create_augroup('MarkdownPreview', { clear = true })
+  local function on(events, callback)
+    api.nvim_create_autocmd(events, { group = group, callback = callback })
+  end
+  on('ColorScheme', highlight.setup)
+  local previous
+  on('WinLeave', function()
+    previous = api.nvim_get_current_win()
+  end)
+  on('WinNew', function(ev)
+    local state = M.active[ev.buf]
+    if state then
+      attach(api.nvim_get_current_win(), state, previous)
+    end
+  end)
+  on({ 'BufEnter', 'BufWinEnter', 'WinEnter' }, sync_windows)
+  on('BufLeave', function(ev)
+    local state = M.active[ev.buf]
+    if state then
+      restore(state, api.nvim_get_current_win())
+    end
+  end)
+  on('WinClosed', function(ev)
+    for _, state in pairs(M.active) do
+      state.windows[tonumber(ev.match)] = nil
+    end
+  end)
+  on({ 'BufUnload', 'FileType' }, function(ev)
+    local state = M.active[ev.buf]
+    if not state then
+      return
+    end
+    if ev.event == 'BufUnload' or not config.supports(ev.buf) then
+      M.disable(ev.buf)
+    else
+      sync_highlighter(ev.buf, state)
+    end
+  end)
+end
+
+function M.enable(buf)
+  if M.active[buf] then
+    return true
+  end
+  local parser = assert(vim.treesitter.get_parser(buf, 'markdown'))
+  if not next(M.active) then
+    start()
+  end
+  M.active[buf] = {
+    parser = parser,
+    windows = {},
+    modifiable = vim.bo[buf].modifiable,
+  }
+  vim.bo[buf].modifiable = false
+  sync_windows()
+  api.nvim__redraw({ buf = buf, valid = false })
+  return true
+end
+
+function M.disable(buf)
+  local state = M.active[buf]
+  if not state then
+    return
+  end
+  M.active[buf] = nil
+  for win in pairs(state.windows) do
+    if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then
+      restore(state, win)
+    end
+  end
+  if state.resume then
+    state.resume()
+  end
+  vim.bo[buf].modifiable = state.modifiable
+  if not next(M.active) then
+    api.nvim_del_augroup_by_id(group)
+    render.stop()
+  end
+  api.nvim__redraw({ buf = buf, valid = false })
+end
+
+return M
