@@ -127,13 +127,32 @@ right). Write one statement per line. Nodes can have plain IDs, rectangular
 labels (`A[Start]`) or decision labels (`B{Ready?}`). Connect them with
 `-->`, chain arrows, or label a branch with `-->|Yes|`.
 
-The diagram must form a single tree. Joins, cycles, subgraphs, styling
-directives and other diagram types fall back to ordinary code blocks.
-The same applies to blocks over 48 nodes, 128 source lines or 512 bytes
-per line. Each split shows the diagram only if it fits the text width
-and leaves two rows of vertical space. Resizing the window updates the
-preview. Use `j` and `k` to move past a diagram. At the start or end of
-a file, the diagram remains reachable even without adjacent text.
+Top-down charts also support parallel branches of equal depth that
+rejoin at one node. Use `-.->` or `-.label.->` for a dotted arrow.
+These charts use a compact layout with one row per node. Vertical arrows
+have a solid (`│`) or dotted (`┊`) line above the arrowhead. Labels sit
+beside the line, including where paths split and rejoin.
+
+```mermaid
+flowchart TD
+    A[Read] --> B[Data]
+    A --> C[Index]
+    B --> D[Merge]
+    C -.lookup.-> D
+    D --> E[Output]
+```
+
+Each split uses its own available width and height. Long top-down chains
+switch to compact rows when the boxes would exceed the window height.
+Use `j` and `k` to move past a diagram. For a compact diagram taller than
+one window, these keys stop in each half so you can see both parts.
+
+Cycles, partial joins, nested parallel branches with joins, subgraphs,
+styling directives and other diagram types fall back to ordinary code
+blocks. Left-to-right diagrams support trees with solid arrows only.
+Fallback also applies if the diagram exceeds the available width or two
+window heights, or the block exceeds 48 nodes, 128 source lines or
+512 bytes per line.
 
 Set `mermaid = false` to keep flowcharts as code. Setting
 `code_blocks = false` also disables Mermaid rendering.

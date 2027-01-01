@@ -229,12 +229,20 @@ local function place(ctx, pos, goal)
       saved = nil
     end
     api.nvim_win_set_cursor(win, { pos.row + 1, p.byte })
+    -- Each stop is the last row of a diagram section. Centering the
+    -- cursor on a long jump can scroll its first virtual rows out of view.
+    if p.diagram_height then
+      vim.cmd('redraw')
+      if fn.winline() < p.diagram_height then
+        vim.cmd.normal({ args = { 'zb' }, bang = true })
+      end
+    end
   end
   local cur = fn.getcurpos()
   state.cursors[win] = {
     row = pos.row, col = cur[3], off = cur[4], byte = p.byte, goal = goal,
     virtualedit = saved, lines = pos.lines, sub = pos.sub, index = pos.index,
-    width = ctx.width, wrap = ctx.wrap, tick = ctx.tick,
+    width = ctx.width, height = ctx.height, wrap = ctx.wrap, tick = ctx.tick,
   }
 end
 
@@ -243,6 +251,7 @@ local function context(buf, state)
   return {
     buf = buf, win = win, state = state, parser = state.parser,
     count = api.nvim_buf_line_count(buf), wrap = vim.wo[win].wrap,
+    height = api.nvim_win_get_height(win),
     width = math.max(1, api.nvim_win_get_width(win) - fn.getwininfo(win)[1].textoff),
   }
 end
@@ -257,7 +266,8 @@ local function move(buf, state, key)
   ctx.tick = api.nvim_buf_get_changedtick(buf)
   if current(win, last) then
     byte, goal = last.byte, last.goal
-    if last.width == ctx.width and last.wrap == ctx.wrap and last.tick == ctx.tick then
+    if last.width == ctx.width and last.height == ctx.height
+        and last.wrap == ctx.wrap and last.tick == ctx.tick then
       lines = last.lines
     end
   end

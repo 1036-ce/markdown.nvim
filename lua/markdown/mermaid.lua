@@ -1,10 +1,24 @@
 local api, width = vim.api, vim.fn.strdisplaywidth
 local M = {}
 
--- Only lay out rooted trees. Reject the entire block on unsupported syntax,
--- so a missing edge can never silently change the meaning of a diagram.
+-- Keep the label and stroke on the edge. Two arrows entering the same
+-- node can have different meanings and must remain distinguishable.
+local function arrow(s)
+  local a, b = s:find('-->', 1, true)
+  local start, stop, label = s:find('%-%.(.-)%.%->')
+  local short = s:find('-.->', 1, true)
+  if short and (not start or short <= start) then
+    start, stop, label = short, short + 3, nil
+  end
+  if start and (not a or start < a) then
+    return start, stop, { dotted = true, label = label and vim.trim(label) }
+  end
+  return a, b, {}
+end
+
 local function parse(lines)
   local nodes, direction, count = {}, nil, 0
+  local special = false
   local function node(s)
     local id, tail = s:match('^([%w_]+)%s*(.*)$')
     if not id then return end
@@ -12,7 +26,7 @@ local function parse(lines)
     if not v then
       count = count + 1
       if count > 48 then return end
-      v = { label = id, children = {} }
+      v = { label = id, links = {}, incoming = 0 }
       nodes[id] = v
     end
     if tail ~= '' then
@@ -34,51 +48,53 @@ local function parse(lines)
       else
         local prev, edge
         while true do
-          local a, b = s:find('-->', 1, true)
+          local a, b, next_edge = arrow(s)
           local v = node(vim.trim(a and s:sub(1, a - 1) or s))
           if not v or v == prev then return end
           if prev then
-            if v.parent then return end
-            v.parent, v.edge = prev, edge
-            table.insert(prev.children, v)
+            v.incoming = v.incoming + 1
+            edge.to = v
+            table.insert(prev.links, edge)
+            if v.incoming > 1 or edge.dotted then special = true end
           end
           if not a then break end
-          prev, s = v, vim.trim(s:sub(b + 1))
-          edge = s:match('^|([^|]+)|')
-          if edge then
-            if edge:find('%c') then return end
-            s = vim.trim(s:sub(#edge + 3))
+          prev, edge, s = v, next_edge, vim.trim(s:sub(b + 1))
+          local label = s:match('^|([^|]+)|')
+          if label then
+            if edge.label then return end
+            edge.label = label
+            s = vim.trim(s:sub(#label + 3))
           end
+          if edge.label and edge.label:find('%c') then return end
         end
       end
     end
   end
   local root
   for _, v in pairs(nodes) do
-    if not v.parent then
+    if v.incoming == 0 then
       if root then return end
       root = v
     end
   end
-  return root, direction == 'LR', count
+  return root, direction == 'LR', count, special
 end
 
 -- Span is measured across the direction of travel, in columns for TD
 -- and rows for LR. Reserve space for edge labels before placing siblings.
-local function layout(lines, limit, height)
-  local root, lr, remaining = parse(lines)
-  if not root or width('─▼▶◇') ~= 4 then return end
+local function tree(root, lr, remaining, limit, height)
   local gap = lr and 1 or 3
-  local function size(v)
+  local function size(v, label)
     remaining = remaining - 1
     v.width = width(v.label) + 4
     v.child_span, v.label_width = 0, 0
-    for i, child in ipairs(v.children) do
-      size(child)
+    for i, edge in ipairs(v.links) do
+      local child = edge.to
+      size(child, edge.label)
       v.child_span = v.child_span + child.span + (i > 1 and gap or 0)
-      v.label_width = math.max(v.label_width, width(child.edge or ''))
+      v.label_width = math.max(v.label_width, width(edge.label or ''))
     end
-    v.span = math.max(v.child_span, lr and 3 or math.max(v.width, 2 * width(v.edge or '') + 4))
+    v.span = math.max(v.child_span, lr and 3 or math.max(v.width, 2 * width(label or '') + 4))
   end
   size(root)
   -- With at most one incoming edge per node, a cycle cannot be reached
@@ -99,7 +115,7 @@ local function layout(lines, limit, height)
 
   local function draw(v, x, y)
     if overflow then return end
-    local kids = v.children
+    local kids = v.links
     local mid = (lr and y or x) + math.floor(v.span / 2)
     if lr then y = mid - 1 else x = mid - math.floor(v.width / 2) end
     local bar = ('─'):rep(v.width - 2)
@@ -114,15 +130,16 @@ local function layout(lines, limit, height)
 
     local start = mid - math.floor(v.child_span / 2)
     local ends, joints = {}, {}
-    for i, child in ipairs(kids) do
+    for i, edge in ipairs(kids) do
+      local child = edge.to
       ends[i] = start + math.floor(child.span / 2)
       joints[ends[i]] = true
       start = start + child.span + gap
     end
     local fork = #kids > 1
-    local cross = lr and x + v.width + 1 or y + 3
+    local cross = lr and x + v.width + 1 or y + 4
     if fork then
-      if lr then put(cross - 1, mid, '─') end
+      if lr then put(cross - 1, mid, '─') else put(mid, cross - 1, '│') end
       for t = ends[1], ends[#kids] do
         local char
         if t == mid then char = joints[t] and '┼' or (lr and '┤' or '┴')
@@ -133,8 +150,8 @@ local function layout(lines, limit, height)
         if lr then put(cross, t, char) else put(t, cross, char) end
       end
     end
-    for i, child in ipairs(kids) do
-      local t, label = ends[i], child.edge or ''
+    for i, link in ipairs(kids) do
+      local child, t, label = link.to, ends[i], link.label or ''
       local offset = t - math.floor(child.span / 2)
       if lr then
         local left = fork and cross + 1 or x + v.width
@@ -142,13 +159,10 @@ local function layout(lines, limit, height)
         put(left, t, edge)
         draw(child, left + width(edge), offset)
       else
-        local top = fork and cross + 1 or cross
-        if v.label_width > 0 then
-          put(t, top, '│' .. (child.edge and ' ' .. label or ''))
-          top = top + 1
-        end
-        put(t, top, '▼')
-        draw(child, offset, top + 1)
+        local stem = fork and cross + 1 or y + 3
+        put(t, stem, '│' .. (link.label and ' ' .. label or ''))
+        put(t, stem + 1, '▼')
+        draw(child, offset, stem + 2)
       end
     end
   end
@@ -167,6 +181,18 @@ local function layout(lines, limit, height)
     out[y] = { { table.concat(parts), 'Normal' } }
   end
   return out
+end
+
+local function layout(lines, limit, height)
+  local root, lr, count, special = parse(lines)
+  if not root or width('─▼▶◇') ~= 4 then return end
+  if not special then
+    local rows = tree(root, lr, count, limit, height)
+    if rows then return rows end
+  end
+  if not lr then
+    return require('markdown.flow').compact(root, count, limit, height * 2)
+  end
 end
 
 function M.clear(buf, state)
@@ -208,32 +234,50 @@ function M.show(ctx, node, positions)
     local view = views and views[ctx.win]
     if view and view.width == ctx.width and view.height == height and view.tick == ctx.tick
         and view.blocks[first] ~= nil then
-      return view.blocks[first] ~= false
+      return view.blocks[first]
     end
     -- Reuse a result for all rows crossed by the same offscreen motion.
     if ctx.diagram_first == first then return ctx.diagram_visible end
   else
     if not ctx.diagrams then M.prepare(ctx) end
     local block = ctx.diagrams.blocks[first]
-    if block ~= nil then return block ~= false, block end
+    if block ~= nil then return block end
   end
   local lines = api.nvim_buf_get_lines(ctx.buf, first + 1, last, false)
   local rows = layout(lines, ctx.width, height - 2)
+  local block = rows and {
+    saved = math.max(0, last - first + 1 - #rows),
+    split = #rows > height - 2 and math.floor(#rows / 2) or nil,
+    height = #rows,
+    first = first, last = last,
+  } or false
   if positions then
-    ctx.diagram_first, ctx.diagram_visible = first, rows ~= nil
-    return ctx.diagram_visible
+    ctx.diagram_first, ctx.diagram_visible = first, block
+    return block
   end
   local view = ctx.diagrams
-  local saved = rows and math.max(0, last - first + 1 - #rows) or false
-  view.blocks[first] = saved
-  if rows then
-    api.nvim_buf_set_extmark(ctx.buf, view.ns, first, 0, {
-      virt_text = table.remove(rows, 1), virt_text_pos = 'overlay',
-      virt_lines = rows, priority = 230,
+  view.blocks[first] = block
+  if not block then return false end
+
+  local function anchor(row, text, virtual, above)
+    api.nvim_buf_set_extmark(ctx.buf, view.ns, row, 0, {
+      virt_text = text, virt_text_pos = 'overlay', priority = 230,
+      virt_lines = virtual, virt_lines_above = above,
     })
-    api.nvim_buf_set_extmark(ctx.buf, view.ns, first + 1, 0, { end_row = last, conceal_lines = '' })
   end
-  return rows ~= nil, saved
+  -- Both fences are real cursor positions. Give each half of a tall
+  -- diagram its own stop, so scrolling never jumps over a screen of text.
+  if block.split then
+    local mid = block.split
+    anchor(first, rows[mid], vim.list_slice(rows, 1, mid - 1), true)
+    anchor(last, rows[#rows], vim.list_slice(rows, mid + 1, #rows - 1), true)
+  else
+    anchor(first, table.remove(rows, 1), rows, false)
+  end
+  api.nvim_buf_set_extmark(ctx.buf, view.ns, first + 1, 0, {
+    end_row = block.split and last - 1 or last, conceal_lines = '',
+  })
+  return block
 end
 
 return M

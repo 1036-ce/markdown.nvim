@@ -37,9 +37,9 @@ local function flowcharts(ctx, tree, first, last, positions)
     local stop = last
     for id, node in diagrams:iter_captures(tree:root(), ctx.buf, first, stop) do
       if diagrams.captures[id] == 'diagram' and node:start() >= minimum then
-        local visible, saved = require('markdown.mermaid').show(ctx, node, positions)
-        if positions then return visible end
-        last = last + (saved or 0)
+        local block = require('markdown.mermaid').show(ctx, node, positions)
+        if positions then return block end
+        if block then last = last + block.saved end
       end
     end
     first, minimum = stop, stop
@@ -249,11 +249,17 @@ function M.positions(ctx, row, text)
   ctx.parser:parse({ row, row + 1 })
   ctx.cell_width = measure_inline
   local tree = ctx.parser:trees()[1]
-  if flowcharts(ctx, tree, row, row + 1, true) then
+  local diagram = flowcharts(ctx, tree, row, row + 1, true)
+  if diagram then
     -- Keep a landing point at the file boundaries so that a motion can
     -- scroll a leading or trailing picture fully into view.
-    if row == 0 or row == ctx.count - 1 then
-      return { { { byte = 0, x = 0, text = '' } } }
+    local section
+    if diagram.split then
+      if row == diagram.first then section = diagram.split end
+      if row == diagram.last then section = diagram.height - diagram.split end
+    end
+    if row == 0 or row == ctx.count - 1 or section then
+      return { { { byte = 0, x = 0, text = '', diagram_height = section } } }
     end
     return {}
   end
