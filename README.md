@@ -76,6 +76,13 @@ the displayed text. Counts work, so `3j` moves down three text rows.
 | `w`, `b`, `e` | Move to the next word, previous word or word end in the displayed text. |
 | `0`, `$` | Move to the first or last visible character of the current screen row. |
 
+In Normal mode, press `gf` on a link label or its `↗` to open the local
+file in the current window. This also works with reference links and
+wrapped table cells. Relative paths start in the directory containing the
+Markdown file. A fragment such as `#intro` is ignored. Use `Ctrl-O` to
+return. Outside links, `gf` keeps its native behavior. Setting `links = false`
+leaves your `gf` mapping untouched.
+
 The plugin restores previous mappings when preview ends. You can add a
 toggle mapping to your `init.lua` with
 

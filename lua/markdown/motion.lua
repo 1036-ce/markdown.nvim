@@ -238,13 +238,18 @@ local function place(ctx, pos, goal)
   }
 end
 
-local function move(buf, state, key)
+local function context(buf, state)
   local win = api.nvim_get_current_win()
-  local ctx = {
+  return {
     buf = buf, win = win, state = state, parser = state.parser,
     count = api.nvim_buf_line_count(buf), wrap = vim.wo[win].wrap,
     width = math.max(1, api.nvim_win_get_width(win) - fn.getwininfo(win)[1].textoff),
   }
+end
+
+local function move(buf, state, key)
+  local ctx = context(buf, state)
+  local win = ctx.win
   local last = state.cursors[win]
   local cursor = api.nvim_win_get_cursor(win)
   local row, byte = cursor[1] - 1, cursor[2]
@@ -303,6 +308,36 @@ local function move(buf, state, key)
   place(ctx, pos, goal)
 end
 
+local function source_byte(buf, state, row, col)
+  local win = api.nvim_get_current_win()
+  local last = state.cursors[win]
+  if current(win, last) then return last.byte end
+  -- Mouse clicks and native motions can bypass the preview mappings.
+  -- In a projected table, look up the glyph under the screen cursor.
+  local view = state.table_views and state.table_views[win]
+  if not view or view.rows[row] ~= 'wrapped' then return col end
+  local ctx = context(buf, state)
+  local data = view.compact[row]
+  local anchor = data and data.group.anchor or row
+  if anchor >= ctx.count then return col end
+  local top = fn.screenpos(win, anchor + 1, 1).row
+  if top == 0 then return col end
+  if data then top = top + data.group.offset + data.offset end
+  local info = fn.getwininfo(win)[1]
+  local sub = info.winrow + info.winbar + fn.winline() - top
+  local x = fn.wincol() - info.textoff - 1
+  for _, p in ipairs(read(ctx, row)[sub] or {}) do
+    if p.x == x then return p.byte end
+  end
+  return col
+end
+
+local function open_file(buf, state)
+  local cursor = api.nvim_win_get_cursor(0)
+  local row = cursor[1] - 1
+  require('markdown.link').open(buf, state.parser, row, source_byte(buf, state, row, cursor[2]))
+end
+
 local keys = {
   h = 'h', j = 'j', k = 'k', l = 'l', w = 'w', b = 'b', e = 'e', ['0'] = '0', ['$'] = '$',
   gj = 'j', gk = 'k', ['<Left>'] = 'h', ['<Down>'] = 'j', ['<Up>'] = 'k', ['<Right>'] = 'l',
@@ -315,12 +350,15 @@ function M.attach(buf, state)
     for _, map in ipairs(api.nvim_buf_get_keymap(buf, mode)) do
       existing[map.lhs] = map
     end
-    for key, motion in pairs(keys) do
-      local function callback()
-        move(buf, state, motion)
-      end
+    local function map(key, callback)
       state.maps[#state.maps + 1] = { mode, key, existing[key], callback }
       vim.keymap.set(mode, key, callback, { buffer = buf, silent = true, desc = 'Markdown preview ' .. key })
+    end
+    for key, motion in pairs(keys) do
+      map(key, function() move(buf, state, motion) end)
+    end
+    if mode == 'n' and require('markdown.config').options.links then
+      map('gf', function() open_file(buf, state) end)
     end
   end
 end
