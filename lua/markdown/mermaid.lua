@@ -1,92 +1,6 @@
 local api, width = vim.api, vim.fn.strdisplaywidth
 local M = {}
 
--- Keep the label and stroke on the edge. Two arrows entering the same
--- node can have different meanings and must remain distinguishable.
-local function arrow(s)
-  local a, b = s:find('-->', 1, true)
-  local start, stop, label = s:find('%-%.(.-)%.%->')
-  local short = s:find('-.->', 1, true)
-  if short and (not start or short <= start) then
-    start, stop, label = short, short + 3, nil
-  end
-  if start and (not a or start < a) then
-    return start, stop, { dotted = true, label = label and vim.trim(label) }
-  end
-  return a, b, {}
-end
-
-local function parse(lines)
-  local nodes, direction, count = {}, nil, 0
-  local special = false
-  local function node(s, row, byte)
-    local id, tail = s:match('^([%w_]+)%s*(.*)$')
-    if not id then return end
-    local v = nodes[id]
-    if not v then
-      count = count + 1
-      if count > 48 then return end
-      v = { label = id, links = {}, incoming = 0, row = row, byte = byte }
-      nodes[id] = v
-    end
-    if tail ~= '' then
-      local label = tail:match('^%[([^%[%]]+)%]$') or tail:match('^%{([^{}]+)%}$')
-      if not label or label:find('%c') then return end
-      v.label = label:match('^"(.+)"$') or label
-      v.row = row
-      v.byte = byte + #s - #tail + 1 + (#label ~= #v.label and 1 or 0)
-      v.decision = tail:sub(1, 1) == '{'
-    end
-    return v
-  end
-
-  for row, raw in ipairs(lines) do
-    if #raw > 512 then return end
-    local s = vim.trim(raw):gsub(';%s*$', '')
-    if s ~= '' and not s:match('^%%%%') then
-      if not direction then
-        direction = s:match('^flowchart%s+(%u%u)$') or s:match('^graph%s+(%u%u)$')
-        if direction ~= 'TD' and direction ~= 'TB' and direction ~= 'LR' then return end
-      else
-        local prev, edge
-        local offset = raw:find(s, 1, true) - 1
-        while true do
-          local a, b, next_edge = arrow(s)
-          local v = node(vim.trim(a and s:sub(1, a - 1) or s), row, offset)
-          if not v or v == prev then return end
-          if prev then
-            v.incoming = v.incoming + 1
-            edge.to = v
-            table.insert(prev.links, edge)
-            if v.incoming > 1 or edge.dotted then special = true end
-          end
-          if not a then break end
-          next_edge.row = row
-          next_edge.byte = offset + (next_edge.label and s:find(next_edge.label, a + 2, true) or a) - 1
-          local finish = offset + #s
-          prev, edge, s = v, next_edge, vim.trim(s:sub(b + 1))
-          local label = s:match('^|([^|]+)|')
-          if label then
-            if edge.label then return end
-            edge.label, edge.byte = label, finish - #s + 1
-            s = vim.trim(s:sub(#label + 3))
-          end
-          offset = finish - #s
-          if edge.label and edge.label:find('%c') then return end
-        end
-      end
-    end
-  end
-  local root
-  for _, v in pairs(nodes) do
-    if v.incoming == 0 then
-      if root then return end
-      root = v
-    end
-  end
-  return root, direction == 'LR', count, special
-end
-
 -- Span is measured across the direction of travel, in columns for TD
 -- and rows for LR. Reserve space for edge labels before placing siblings.
 local function tree(root, lr, remaining, limit, height, record)
@@ -127,6 +41,7 @@ local function tree(root, lr, remaining, limit, height, record)
     if lr then y = mid - 1 else x = mid - math.floor(v.width / 2) end
     local bar = ('─'):rep(v.width - 2)
     local corners = v.decision and { '◇', '◇', '◇', '◇' } or { '┌', '┐', '└', '┘' }
+    if v.round then corners = { '╭', '╮', '╰', '╯' } end
     put(x, y, corners[1] .. bar .. corners[2])
     record(y + 1, x + 1, v)
     put(x, y + 1, '│ ' .. v.label .. ' ' .. (lr and #kids > 0 and '├' or '│'))
@@ -194,24 +109,69 @@ local function tree(root, lr, remaining, limit, height, record)
 end
 
 local function layout(lines, limit, height)
-  local root, lr, count, special = parse(lines)
-  if not root or width('─▼▶◇') ~= 4 then return end
-  -- Both layouts report label starts in screen cells. Source locations
+  local graph = require('markdown.flow_parse')(lines)
+  if not graph or width('─▼▶◇') ~= 4 then return end
+  local root, lr, count = graph.root, graph.lr, #graph.nodes
+  -- All layouts report label starts in screen cells. Source locations
   -- stay in bytes, so repeated labels and wide glyphs remain unambiguous.
   local rows, labels = nil, {}
   local function record(y, x, item)
     if not item.label then return end
     labels[y] = labels[y] or {}
-    labels[y][x] = { row = item.row, byte = item.byte, size = #item.label }
+    local group = item.styled and 'Accent' or item.title and 'Group' or item.decision and 'Decision'
+        or item.links and 'Node' or 'Edge'
+    labels[y][x] = {
+      row = item.row, byte = item.byte, size = #item.label, raw_size = item.raw_size or #item.label,
+      offsets = item.offsets, hl = 'MarkdownPreviewDiagram' .. group,
+    }
   end
-  if not special then
+  if not graph.route and not graph.special then
     rows = tree(root, lr, count, limit, height, record)
   end
-  if not rows and not lr then
+  if not rows and not graph.route and not lr then
     labels = {}
-    rows = require('markdown.flow').compact(root, count, limit, height * 2, record)
+    rows = require('markdown.flow').compact(root, count, limit, record)
+  end
+  if not rows and (graph.route or graph.special or not lr) then
+    labels = {}
+    rows = require('markdown.flow_routes').draw(graph, limit, record)
   end
   return rows, labels
+end
+
+-- Apply the same highlights to the cursor row and all other rows.
+local function decorate(rows, labels, limit)
+  local text = {}
+  for i, chunks in ipairs(rows) do
+    local raw = chunks[1][1]
+    text[i] = raw
+    local spans = labels[i]
+    local parts, start = {}, 1
+    local function add(stop, group)
+      if stop > start then
+        parts[#parts + 1] = { raw:sub(start, stop - 1), group }
+        start = stop
+      end
+    end
+    if spans then
+      local x, byte = 0, 1
+      for _, ch in ipairs(vim.fn.split(raw, [[\zs]])) do
+        local span = spans[x]
+        if span then
+          add(byte, 'MarkdownPreviewDiagramLine')
+          add(byte + span.size, span.hl)
+        end
+        byte, x = byte + #ch, x + width(ch)
+      end
+    end
+    add(#raw + 1, 'MarkdownPreviewDiagramLine')
+    -- Keep the same background to the right of both virtual and cursor
+    -- rows. Otherwise CursorLine bleeds through to the end of the window.
+    local pad = limit - width(raw)
+    if pad > 0 then parts[#parts + 1] = { (' '):rep(pad), 'Normal' } end
+    rows[i] = parts
+  end
+  return text
 end
 
 function M.clear(buf, state)
@@ -246,11 +206,9 @@ end
 local function paint(buf, view, block, sub)
   if block.active == sub then return end
   local rows, first = block.rows, block.first
-  local text = rows[sub][1][1]
-  local padding = math.max(0, block.fence_width - width(text))
   block.above = api.nvim_buf_set_extmark(buf, view.ns, first, 0, {
     id = block.above, priority = 230, virt_text_win_col = 0,
-    virt_text = { { text .. (' '):rep(padding), 'Normal' } },
+    virt_text = rows[sub],
     virt_lines = vim.list_slice(rows, 1, sub - 1), virt_lines_above = true,
   })
   block.below = api.nvim_buf_set_extmark(buf, view.ns, first, 0, {
@@ -275,8 +233,9 @@ function M.focus(ctx, block, sub)
   local previous = block.active or 1
   if block.active == sub then return end
   local before = vim.fn.winsaveview()
+  -- Extmarks invalidate the row. Let Neovim draw the new anchor, viewport
+  -- and cursor together instead of flushing a frame mid-motion.
   install(ctx, block, sub)
-  api.nvim__redraw({ win = ctx.win, valid = false })
   -- When the viewport starts inside a diagram, topfill counts the virtual
   -- rows above the anchor. Preserve the first visible row as it moves.
   if before.topline == block.first + 1 then
@@ -290,14 +249,16 @@ end
 function M.positions(block)
   if block.points then return block.points end
   local lines = { diagram = block }
-  for i, chunks in ipairs(block.rows) do
+  for i, text in ipairs(block.text) do
     local points, x, source, offset = {}, 0, nil, 0
     local labels = block.labels[i]
-    for _, glyph in ipairs(vim.fn.split(chunks[1][1], [[\zs]])) do
-      if labels and labels[x] then source, offset = labels[x], 0 end
+    local removed = 0
+    for _, glyph in ipairs(vim.fn.split(text, [[\zs]])) do
+      if labels and labels[x] then source, offset, removed = labels[x], 0, 0 end
+      if source and source.offsets then removed = source.offsets[offset] or removed end
       if source or glyph ~= ' ' then
         points[#points + 1] = {
-          text = glyph, x = x, byte = source and source.byte + offset or 0,
+          text = glyph, x = x, byte = source and source.byte + offset + removed or 0,
           source_row = source and block.first + source.row,
         }
       end
@@ -324,7 +285,7 @@ local function resume(ctx, block)
     for sub, labels in pairs(block.labels) do
       for _, label in pairs(labels) do
         if block.first + label.row == last.source_row and last.byte >= label.byte
-            and last.byte < label.byte + label.size then
+            and last.byte < label.byte + label.raw_size then
           return sub
         end
       end
@@ -356,8 +317,7 @@ function M.show(ctx, node, positions)
   local rows, labels = layout(lines, ctx.width, height - 2)
   local block = rows and {
     saved = math.max(0, last - first + 1 - #rows),
-    first = first, last = last, rows = rows, labels = labels,
-    fence_width = width(api.nvim_buf_get_lines(ctx.buf, first, first + 1, false)[1]),
+    first = first, last = last, rows = rows, labels = labels, text = decorate(rows, labels, ctx.width),
   } or false
   if positions then
     ctx.diagram_first, ctx.diagram_visible = first, block

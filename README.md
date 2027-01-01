@@ -123,24 +123,35 @@ flowchart TD
 ```
 
 Use `flowchart` or `graph` with `TD` / `TB` (top down) or `LR` (left to
-right). Write one statement per line. Nodes can have plain IDs, rectangular
-labels (`A[Start]`) or decision labels (`B{Ready?}`). Connect them with
-`-->`, chain arrows, or label a branch with `-->|Yes|`.
+right). Separate connections with newlines or semicolons.
 
-Top-down charts also support parallel branches of equal depth that
-rejoin at one node. Use `-.->` or `-.label.->` for a dotted arrow.
-These charts use a compact layout with one row per node. Vertical arrows
-have a solid (`│`) or dotted (`┊`) line above the arrowhead. Labels sit
-beside the line, including where paths split and rejoin.
+| Syntax | Preview |
+| --- | --- |
+| `A[Start]`, `A(Start)`, `A{Ready?}` | Rectangular, rounded and decision nodes |
+| `A --> B --> C`, `A <--> B` | Chained or bidirectional arrows |
+| `A -->\|Yes\| B`, `A -- Yes --> B` | Labels beside the connecting line |
+| `A -.-> B`, `A -.retry.-> B` | Dotted arrows, optionally labeled |
+| `A["Vec&lt;Item&gt;"]` | Quoted labels with common HTML entities decoded |
+
+Branches can merge into a shared node. Loops and connections that skip
+nodes run along the sides of the diagram. A `╪` marks a crossing where
+the two paths stay separate. For complex graphs the order in which nodes
+first appear determines their placement.
 
 ```mermaid
 flowchart TD
-    A[Read] --> B[Data]
-    A --> C[Index]
-    B --> D[Merge]
-    C -.lookup.-> D
-    D --> E[Output]
+    subgraph W["Read and validate"]
+        A[Read] --> B{Valid?}
+        B -.retry.-> A
+    end
+    B -- Yes --> C(Output)
+    style C fill:#dcfce7,stroke:#16a34a
 ```
+
+Top-down diagrams support a single level of named `subgraph` groups.
+Keep each group's nodes together in the source. Basic `style` declarations
+with hexadecimal colors or a stroke width in pixels mark a node with the
+theme's `DiagramAccent` highlight. The preview does not evaluate CSS.
 
 Each split uses its own available width and height. Long top-down chains
 switch to compact rows when the boxes would exceed the window height.
@@ -152,12 +163,10 @@ order. Turning preview off on a label returns the cursor to that character
 in the Mermaid source. Generated borders and arrows return to the opening
 fence.
 
-Cycles, partial joins, nested parallel branches with joins, subgraphs,
-styling directives and other diagram types fall back to ordinary code
-blocks. Left-to-right diagrams support trees with solid arrows only.
-Fallback also applies if the diagram exceeds the available width or two
-window heights, or the block exceeds 48 nodes, 128 source lines or
-512 bytes per line.
+Unsupported syntax, nested groups, self-loops, disconnected components
+and diagrams that cannot fit the available width stay as ordinary code
+blocks. A block can contain up to 48 nodes, 96 edges, 128 source lines
+and 512 bytes per line. Tall diagrams scroll with the buffer.
 
 Set `mermaid = false` to keep flowcharts as code. Setting
 `code_blocks = false` also disables Mermaid rendering.
@@ -262,7 +271,8 @@ vim.api.nvim_set_hl(0, 'MarkdownPreviewBullet', { link = 'Identifier' })
 All groups use the `MarkdownPreview` prefix followed by one of
 `Heading1` through `Heading6`, `Bold`, `Italic`, `Strike`, `Code`, `CodeBlock`,
 `TableHeader`, `TableBorder`, `Bullet`, `Checked`, `Unchecked`, `Quote`, `Rule`,
-`Link` or `Image`.
+`Link`, `Image`, `DiagramNode`, `DiagramDecision`, `DiagramEdge`, `DiagramLine`,
+`DiagramGroup` or `DiagramAccent`.
 
 ## Development
 

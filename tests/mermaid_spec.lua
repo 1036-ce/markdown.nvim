@@ -122,6 +122,30 @@ md.disable()
 eq(tick, api.nvim_buf_get_changedtick(buf))
 eq(source, api.nvim_buf_get_lines(buf, 0, -1, false))
 
+-- Moving the anchor may change the number column, but all diagram cells
+-- (including the background after short rows) should stay identical.
+local number, relative, cursorline = vim.wo.number, vim.wo.relativenumber, vim.wo.cursorline
+vim.wo.number, vim.wo.relativenumber, vim.wo.cursorline = true, true, true
+preview(source)
+local offset = vim.fn.getwininfo(api.nvim_get_current_win())[1].textoff
+local function diagram_grid()
+  local grid = {}
+  for row = 2, 21 do
+    for col = offset + 1, vim.o.columns do
+      grid[#grid + 1] = { vim.fn.screenstring(row, col), vim.fn.screenattr(row, col) }
+    end
+  end
+  return grid
+end
+local initial = diagram_grid()
+for _, key in ipairs({ 'j', 'j', 'j', 'j', 'k', 'k', 'k' }) do
+  vim.cmd('normal ' .. key)
+  vim.cmd('redraw')
+  assert(vim.deep_equal(initial, diagram_grid()), 'diagram changed during ' .. key)
+end
+md.disable()
+vim.wo.number, vim.wo.relativenumber, vim.wo.cursorline = number, relative, cursorline
+
 -- A diagram at either end must be reachable even without adjacent text.
 local long = vim.deepcopy(td)
 for i = 1, 80 do long[#long + 1] = 'row ' .. i end
@@ -274,14 +298,98 @@ eq('│       │', vim.trim(screen(6)))
 eq('▼       ▼', vim.trim(screen(7)))
 md.disable()
 
--- Invalid syntax, disconnected components, partial joins and cycles stay literal.
+-- Regression cases for graphs that used to fall back to literal text.
+local function graph(body, direction)
+  local lines = { 'before', '```mermaid', 'flowchart ' .. (direction or 'TD') }
+  vim.list_extend(lines, body)
+  vim.list_extend(lines, { '```', 'after' })
+  preview(lines)
+  local text = grid()
+  assert(not text:find('flowchart', 1, true), vim.inspect(body))
+  return text, lines
+end
+
+local cycle = graph({ 'A[Read] --> B{Ready?}', 'B -- yes --> C[Write]', 'C -.retry.-> A' })
+assert(cycle:find('│ yes', 1, true))
+assert(cycle:find('┌┄.*▶%[ Read %]'))
+assert(cycle:find('└┄.*retry┄%[ Write %]'))
+move('j0w', 2)
+eq('R', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+md.disable()
+
+local both = graph({ 'A <--> B', 'B <--> C', 'C --> A' })
+assert(both:find('▲') and both:find('▼') and both:find('▶'))
+md.disable()
+
+local horizontal = graph({ 'A[读] <--> B[检查] --> C[输出]', 'C -.retry.-> A' }, 'LR')
+assert(horizontal:find('◀─▶', 1, true) and horizontal:find('┄retry┄', 1, true))
+assert(horizontal:find('▼', 1, true))
+md.disable()
+
+local incoming = graph({ 'A --> B', 'C --> B' })
+assert(incoming:find('▼') and incoming:find('▶'))
+md.disable()
+
+local partial = graph({ 'A --> B --> E', 'A --> C --> E', 'A --> D --> F' })
+eq(1, select(2, partial:gsub('%[ E %]', '')))
+assert(partial:find('◀', 1, true) or partial:find('▶', 1, true))
+md.disable()
+
+local fan = graph({ 'A[输入一] --> M[汇合]', 'B[输入二] --> M', 'C --> M',
+  'M --> D[输出一]', 'M --> E[输出二]', 'style M fill:#fef3c7,stroke-width:3px' }, 'LR')
+assert(fan:find('┼──▶[ 汇合 ]──┤', 1, true))
+assert(fan:find('──▶[ 输出二 ]', 1, true))
+eq(1, select(2, fan:gsub('汇合', '')))
+local row = screen(4)
+local accent = vim.fn.strdisplaywidth(row:match('^(.-)汇合')) + 1
+local normal = vim.fn.strdisplaywidth(row:match('^(.-)B %]')) + 1
+assert(vim.fn.screenattr(4, accent) ~= vim.fn.screenattr(4, normal))
+move('3j0w', 2)
+move('w', 2)
+eq('汇', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+assert(vim.fn.screenattr(4, accent) ~= vim.fn.screenattr(4, normal), 'active row lost its accent')
+md.disable()
+
+local grouped, raw = graph({ 'S --> A', 'subgraph W["写入阶段"]', 'A --> B[提交]', 'end',
+  'B --> C', 'style B fill:#dcfce7,stroke:#16a34a,color:#111' })
+assert(grouped:find('╭─ 写入阶段', 1, true) and grouped:find('╰─', 1, true))
+move('j2w', 2)
+eq('写', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+md.disable()
+eq({ 5, raw[5]:find('写', 1, true) - 1 }, api.nvim_win_get_cursor(0))
+
+local semis = 'graph LR; A(["a --> b"]) -->|"通过"| B["Vec&lt;中文&gt;"]'
+preview({ '```mermaid', semis, '```' })
+assert(screen(1):find('╭', 1, true))
+assert(screen(2):find('a --> b', 1, true) and screen(2):find('─通过─▶', 1, true))
+assert(screen(2):find('Vec<中文>', 1, true))
+move('j$b', 1)
+move('b', 1)
+eq('中', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+md.disable()
+eq({ 2, semis:find('中', 1, true) - 1 }, api.nvim_win_get_cursor(0))
+
+-- The active row can travel beyond twice the window height.
+local chain = { 'before', '```mermaid', 'flowchart TD' }
+for i = 1, 16 do chain[#chain + 1] = ('N%d --> N%d'):format(i, i + 1) end
+vim.list_extend(chain, { '```', 'after' })
+vim.o.lines = 22
+preview(chain)
+move('49j', 2)
+eq('[ N17 ]', vim.trim(screen(vim.fn.winline())))
+move('48k', 2)
+eq('[ N1 ]', vim.trim(screen(vim.fn.winline())))
+md.disable()
+vim.o.lines = height
+
+-- Invalid syntax, disconnected components and unsupported directives stay literal.
 for _, body in ipairs({
-  { 'A --> B --> A' }, { 'A --> B', 'C --> B' }, { 'A --> B', 'C --> D' },
-  { 'A --> B', 'C --> D --> C' }, { 'A -->' }, { 'A --> B', 'style B fill:red' },
-  { 'subgraph group', 'A --> B', 'end' }, { 'A --> A' }, { ('x'):rep(513) },
-  { 'A --> B --> D', 'A --> C --> D', 'D -.loop.-> B' },
-  { 'A --> B --> E', 'A --> C --> E', 'A --> D --> F' },
+  { 'A --> B', 'C --> D' }, { 'A --> B', 'C --> D --> C' },
+  { 'A -->' }, { 'A --> B', 'style B fill:red' },
+  { 'subgraph group', 'A --> B' }, { 'A --> A' }, { ('x'):rep(513) },
+  { 'subgraph one', 'subgraph two', 'A --> B', 'end', 'end' },
   { 'A --> B', 'A --> C', 'C -.missing end-> B' },
+  { 'A --> B', 'click A "https://example.org"' },
 }) do
   local lines = { 'before', '```mermaid', 'flowchart TD' }
   vim.list_extend(lines, body)

@@ -18,6 +18,9 @@ function M.setup()
   define('Code', { bg = bg, fg = color('String').fg })
   define('CodeBlock', { bg = bg })
   define('TableHeader', { fg = color('Title').fg, bold = true })
+  -- Keep box drawing upright even when the theme uses italic comments.
+  define('DiagramLine', { fg = color('Comment').fg })
+  define('DiagramAccent', { fg = color('Special').fg, bold = true })
   define('Bold', { bold = true })
   define('Italic', { italic = true })
   define('Strike', { strikethrough = true })
@@ -25,6 +28,8 @@ function M.setup()
     Bullet = 'Special', Checked = 'DiagnosticOk', Unchecked = 'Comment',
     Quote = 'Comment', Rule = 'Comment',
     TableBorder = 'Comment',
+    DiagramNode = 'Normal', DiagramDecision = 'Conditional',
+    DiagramEdge = 'String', DiagramGroup = 'Title',
     Link = 'Underlined', Image = 'Special',
   }) do
     define(name, { link = link })

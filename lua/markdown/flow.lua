@@ -42,6 +42,7 @@ local function measure(layers)
     layer.columns = columns
     for i, node in ipairs(layer.nodes) do
       node.text = node.decision and ('◇ ' .. node.label .. ' ◇') or ('[ ' .. node.label .. ' ]')
+      if node.round then node.text = '( ' .. node.label .. ' )' end
       columns[i] = math.max(columns[i], width(node.text))
     end
     if #layer.nodes == 1 and #layer.edges > 1 then columns = {} end
@@ -82,7 +83,7 @@ local function junction(points, middle, join)
 end
 
 -- Use one row per node and keep arrow labels beside their own paths.
-function M.compact(root, count, limit, height, record)
+function M.compact(root, count, limit, record)
   local layers = levels(root, count)
   if not layers or width('┊') ~= 1 then return end
   local span = measure(layers)
@@ -125,7 +126,7 @@ function M.compact(root, count, limit, height, record)
       end
     end
   end
-  if #rows <= height then return rows end
+  return rows
 end
 
 return M
