@@ -82,7 +82,7 @@ local function junction(points, middle, join)
 end
 
 -- Use one row per node and keep arrow labels beside their own paths.
-function M.compact(root, count, limit, height)
+function M.compact(root, count, limit, height, record)
   local layers = levels(root, count)
   if not layers or width('┊') ~= 1 then return end
   local span = measure(layers)
@@ -97,6 +97,7 @@ function M.compact(root, count, limit, height)
     local points, line = centers(layer.columns, middle), ''
     for i, node in ipairs(layer.nodes) do
       local start = points[i] - math.floor(width(node.text) / 2)
+      record(#rows + 1, start + 2, node)
       line = line .. (' '):rep(start - width(line)) .. node.text
     end
     emit(line)
@@ -108,6 +109,7 @@ function M.compact(root, count, limit, height)
       end
       local paths, arrows = '', ''
       for i, edge in ipairs(layer.edges) do
+        record(#rows + 1, points[i] + 2, edge)
         local label = edge.label and ' ' .. edge.label or ''
         local stroke = edge.dotted and '┊' or '│'
         paths = paths .. (' '):rep(points[i] - width(paths)) .. stroke .. label

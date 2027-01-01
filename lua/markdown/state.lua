@@ -54,9 +54,15 @@ local function attach(win, state, parent)
   local cursor = state.cursors[parent]
   if cursor and cursor.virtualedit and wo.virtualedit == 'all' then
     -- A split inherits the parent's temporary virtual columns, too.
-    wo.virtualedit = cursor.virtualedit
-    if api.nvim_win_get_cursor(win)[1] == cursor.row + 1 then
-      api.nvim_win_set_cursor(win, { cursor.row + 1, cursor.byte })
+    local inherited = api.nvim_win_get_cursor(win)[1] == cursor.row + 1
+    if inherited and cursor.lines.diagram then
+      -- Keep the fence as the anchor until the new split lays out its graph.
+      state.cursors[win] = cursor
+    else
+      wo.virtualedit = cursor.virtualedit
+      if inherited then
+        api.nvim_win_set_cursor(win, { cursor.row + 1, cursor.byte })
+      end
     end
   end
   state.windows[win] = original
@@ -150,6 +156,13 @@ function M.enable(buf)
   motion.attach(buf, M.active[buf])
   vim.bo[buf].modifiable = false
   sync_windows()
+  if config.options.code_blocks and config.options.mermaid then
+    for win in pairs(M.active[buf].windows) do
+      if api.nvim_win_get_cursor(win)[1] > 1 then
+        api.nvim_win_call(win, function() motion.enter_diagram(buf, M.active[buf]) end)
+      end
+    end
+  end
   api.nvim__redraw({ buf = buf, valid = false })
   return true
 end

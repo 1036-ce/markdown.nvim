@@ -159,6 +159,7 @@ local function block(ctx, name, node)
     if ctx.diagrams and ctx.diagrams.blocks[r] then return end
     mark(ctx, r, c, er, ec, 'CodeBlock', { hl_eol = true, priority = 80 })
   elseif name == 'fence' and opts.code_blocks then
+    if ctx.diagrams and ctx.diagrams.blocks[r] then return end
     replace(ctx, r, c, #line(ctx, r))
   end
 end
@@ -243,27 +244,23 @@ local function draw(ctx, first, last)
   end
 end
 
--- Collect the same decorations as a redraw, including for a destination
--- outside the viewport. Never install extmarks from a motion.
-function M.positions(ctx, row, text)
+function M.diagram_positions(ctx, row)
   ctx.parser:parse({ row, row + 1 })
-  ctx.cell_width = measure_inline
   local tree = ctx.parser:trees()[1]
   local diagram = flowcharts(ctx, tree, row, row + 1, true)
   if diagram then
-    -- Keep a landing point at the file boundaries so that a motion can
-    -- scroll a leading or trailing picture fully into view.
-    local section
-    if diagram.split then
-      if row == diagram.first then section = diagram.split end
-      if row == diagram.last then section = diagram.height - diagram.split end
-    end
-    if row == 0 or row == ctx.count - 1 or section then
-      return { { { byte = 0, x = 0, text = '', diagram_height = section } } }
-    end
-    return {}
+    return require('markdown.mermaid').positions(diagram)
   end
+end
+
+-- Collect the same decorations as a redraw, including for a destination
+-- outside the viewport. Never install extmarks while measuring a motion.
+function M.positions(ctx, row, text)
+  local lines = M.diagram_positions(ctx, row)
+  if lines then return lines end
+  ctx.cell_width = measure_inline
   if config.options.tables then
+    local tree = ctx.parser:trees()[1]
     for _, node in tables:iter_captures(tree:root(), ctx.buf, row, row + 1) do
       local lines = require('markdown.table').positions(ctx, node, row, text)
       if lines then

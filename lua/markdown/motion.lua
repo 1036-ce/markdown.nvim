@@ -51,12 +51,12 @@ local function read(ctx, row)
   return positions or prose(ctx, row, text, conceals)
 end
 
-local function locate(lines, byte)
+local function locate(lines, byte, source_row)
   local best, sub, index = math.huge, 1, 1
   for n, line in ipairs(lines) do
     for i, p in ipairs(line) do
       local distance = math.abs(byte - p.byte)
-      if distance < best then
+      if distance < best and (not source_row or p.source_row == source_row) then
         best, sub, index = distance, n, i
       end
     end
@@ -70,6 +70,7 @@ end
 
 local function step_line(ctx, pos, dir)
   local row, lines, sub = pos.row, pos.lines, pos.sub + dir
+  if lines.diagram and dir > 0 and not lines[sub] then row = lines.diagram.last end
   while not lines[sub] do
     row = row + dir
     if row < 0 or row >= ctx.count then
@@ -87,7 +88,7 @@ local function step_line(ctx, pos, dir)
     lines = read(ctx, row)
     sub = dir > 0 and 1 or #lines
   end
-  pos.row, pos.lines, pos.sub = row, lines, sub
+  pos.row, pos.lines, pos.sub = lines.diagram and lines.diagram.first or row, lines, sub
   pos.index = dir > 0 and 1 or #lines[sub]
   return true
 end
@@ -107,6 +108,7 @@ end
 local function word_boundary(pos, dir)
   local p = point(pos)
   local neighbor = pos.lines[pos.sub][pos.index + dir]
+  if pos.lines.diagram and (not neighbor or not neighbor.source_row) then return true end
   if neighbor then
     local left, right = p, neighbor
     if dir < 0 then left, right = neighbor, p end
@@ -137,7 +139,8 @@ local function word(ctx, pos, key)
     local p = point(pos)
     if p.text == '' then
       if key ~= 'e' then return true end
-    elseif fn.charclass(p.text) ~= 0 and word_boundary(pos, key == 'e' and 1 or -1) then
+    elseif (not pos.lines.diagram or p.source_row) and fn.charclass(p.text) ~= 0
+        and word_boundary(pos, key == 'e' and 1 or -1) then
       return true
     end
   end
@@ -156,7 +159,7 @@ function M.restore(win, state)
     local same = current(win, last)
     vim.wo[win][0].virtualedit = last.virtualedit
     if same then
-      api.nvim_win_set_cursor(win, { last.row + 1, last.byte })
+      api.nvim_win_set_cursor(win, { (last.source_row or last.row) + 1, last.byte })
     end
   end
 end
@@ -202,45 +205,49 @@ local function place(ctx, pos, goal)
     view.adjust = nil
   end
   local saved = last and last.virtualedit
-  if pos.lines.projected then
+  if pos.lines.projected or pos.lines.diagram then
     -- Overlay text can extend past EOL or have a different column order.
     -- Use the window's native virtual columns to place the real cursor.
     if not saved then
       saved = vim.wo[win][0].virtualedit
       vim.wo[win][0].virtualedit = 'all'
     end
-    api.nvim_win_set_cursor(win, { pos.row + 1, 0 })
-    if view and view.focus ~= pos.row then
-      view.focus = pos.row
-      if view.compact[pos.row] then
-        view.dirty = true
-        api.nvim__redraw({ win = win, valid = false })
+    if pos.lines.diagram then
+      require('markdown.mermaid').focus(ctx, pos.lines.diagram, pos.sub)
+      api.nvim_win_set_cursor(win, { pos.row + 1, 0 })
+      vim.cmd.normal({ args = { (p.x + 1) .. '|' }, bang = true })
+      -- The buffer row is unchanged. Neovim can miss the extra screen
+      -- row above the cursor when it reaches the bottom of the window.
+      local overflow = fn.winline() - ctx.height
+      if overflow > 0 then
+        vim.cmd.normal({ args = { overflow .. vim.keycode('<C-e>') }, bang = true })
       end
+    else
+      api.nvim_win_set_cursor(win, { pos.row + 1, 0 })
+      if view and view.focus ~= pos.row then
+        view.focus = pos.row
+        if view.compact[pos.row] then
+          view.dirty = true
+          api.nvim__redraw({ win = win, valid = false })
+        end
+      end
+      if not view or not view.rows[pos.row] or view.compact[pos.row] then
+        vim.cmd('redraw')
+      end
+      local offset = compact_offset(ctx, pos.row)
+      local column = (offset + pos.sub - 1) * ctx.width + p.x + 1
+      screen_column(ctx, pos.row, column)
     end
-    if not view or not view.rows[pos.row] or view.compact[pos.row] then
-      vim.cmd('redraw')
-    end
-    local offset = compact_offset(ctx, pos.row)
-    local column = (offset + pos.sub - 1) * ctx.width + p.x + 1
-    screen_column(ctx, pos.row, column)
   else
     if saved then
       vim.wo[win][0].virtualedit = saved
       saved = nil
     end
     api.nvim_win_set_cursor(win, { pos.row + 1, p.byte })
-    -- Each stop is the last row of a diagram section. Centering the
-    -- cursor on a long jump can scroll its first virtual rows out of view.
-    if p.diagram_height then
-      vim.cmd('redraw')
-      if fn.winline() < p.diagram_height then
-        vim.cmd.normal({ args = { 'zb' }, bang = true })
-      end
-    end
   end
   local cur = fn.getcurpos()
   state.cursors[win] = {
-    row = pos.row, col = cur[3], off = cur[4], byte = p.byte, goal = goal,
+    row = pos.row, col = cur[3], off = cur[4], byte = p.byte, source_row = p.source_row, goal = goal,
     virtualedit = saved, lines = pos.lines, sub = pos.sub, index = pos.index,
     width = ctx.width, height = ctx.height, wrap = ctx.wrap, tick = ctx.tick,
   }
@@ -256,6 +263,22 @@ local function context(buf, state)
   }
 end
 
+-- A toggle can start in the middle of a fenced block. Move off the
+-- hidden source immediately and preserve the exact byte for a round trip.
+function M.enter_diagram(buf, state)
+  local ctx = context(buf, state)
+  local cursor = api.nvim_win_get_cursor(ctx.win)
+  local row, byte = cursor[1] - 1, cursor[2]
+  ctx.tick = api.nvim_buf_get_changedtick(buf)
+  local lines = render.diagram_positions(ctx, row)
+  if not lines or row == lines.diagram.first then return end
+  local sub, index = locate(lines, byte, row)
+  if row == lines.diagram.last then sub, index = #lines, 1 end
+  place(ctx, { row = lines.diagram.first, lines = lines, sub = sub, index = index })
+  local last = state.cursors[ctx.win]
+  last.source_row, last.byte = row, byte
+end
+
 local function move(buf, state, key)
   local ctx = context(buf, state)
   local win = ctx.win
@@ -264,17 +287,33 @@ local function move(buf, state, key)
   local row, byte = cursor[1] - 1, cursor[2]
   local goal, lines
   ctx.tick = api.nvim_buf_get_changedtick(buf)
-  if current(win, last) then
+  local same = current(win, last)
+  if same then
     byte, goal = last.byte, last.goal
-    if last.width == ctx.width and last.height == ctx.height
+    -- A split can return to its previous size with a new set of marks.
+    -- Look up the live diagram rather than reusing a detached layout.
+    if not last.lines.diagram and last.width == ctx.width and last.height == ctx.height
         and last.wrap == ctx.wrap and last.tick == ctx.tick then
       lines = last.lines
     end
   end
   lines = lines or read(ctx, row)
-  local pos = { row = row, lines = lines }
+  local diagram = lines.diagram
+  local pos = { row = diagram and diagram.first or row, lines = lines }
   if last and lines == last.lines then
     pos.sub, pos.index = last.sub, last.index
+  elseif diagram and same and last.source_row then
+    pos.sub, pos.index = locate(lines, byte, last.source_row)
+  elseif diagram and row ~= diagram.first and row ~= diagram.last then
+    -- A native jump or enabling preview can start on hidden source.
+    pos.sub, pos.index = locate(lines, byte, row)
+  elseif diagram then
+    pos.sub = row == diagram.last and #lines or diagram.active or 1
+    pos.index = 1
+    local x = fn.virtcol('.') - 1
+    for i, p in ipairs(lines[pos.sub]) do
+      if p.x <= x then pos.index = i end
+    end
   else
     pos.sub, pos.index = locate(lines, byte)
   end
@@ -303,7 +342,7 @@ local function move(buf, state, key)
       for _ = 1, count do
         if pos.lines[pos.sub][pos.index + dir] then
           pos.index = pos.index + dir
-        elseif pos.lines[pos.sub + dir] then
+        elseif not pos.lines.diagram and pos.lines[pos.sub + dir] then
           step_line(ctx, pos, dir)
         else
           break

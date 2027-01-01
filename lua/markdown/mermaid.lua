@@ -19,26 +19,28 @@ end
 local function parse(lines)
   local nodes, direction, count = {}, nil, 0
   local special = false
-  local function node(s)
+  local function node(s, row, byte)
     local id, tail = s:match('^([%w_]+)%s*(.*)$')
     if not id then return end
     local v = nodes[id]
     if not v then
       count = count + 1
       if count > 48 then return end
-      v = { label = id, links = {}, incoming = 0 }
+      v = { label = id, links = {}, incoming = 0, row = row, byte = byte }
       nodes[id] = v
     end
     if tail ~= '' then
       local label = tail:match('^%[([^%[%]]+)%]$') or tail:match('^%{([^{}]+)%}$')
       if not label or label:find('%c') then return end
       v.label = label:match('^"(.+)"$') or label
+      v.row = row
+      v.byte = byte + #s - #tail + 1 + (#label ~= #v.label and 1 or 0)
       v.decision = tail:sub(1, 1) == '{'
     end
     return v
   end
 
-  for _, raw in ipairs(lines) do
+  for row, raw in ipairs(lines) do
     if #raw > 512 then return end
     local s = vim.trim(raw):gsub(';%s*$', '')
     if s ~= '' and not s:match('^%%%%') then
@@ -47,9 +49,10 @@ local function parse(lines)
         if direction ~= 'TD' and direction ~= 'TB' and direction ~= 'LR' then return end
       else
         local prev, edge
+        local offset = raw:find(s, 1, true) - 1
         while true do
           local a, b, next_edge = arrow(s)
-          local v = node(vim.trim(a and s:sub(1, a - 1) or s))
+          local v = node(vim.trim(a and s:sub(1, a - 1) or s), row, offset)
           if not v or v == prev then return end
           if prev then
             v.incoming = v.incoming + 1
@@ -58,13 +61,17 @@ local function parse(lines)
             if v.incoming > 1 or edge.dotted then special = true end
           end
           if not a then break end
+          next_edge.row = row
+          next_edge.byte = offset + (next_edge.label and s:find(next_edge.label, a + 2, true) or a) - 1
+          local finish = offset + #s
           prev, edge, s = v, next_edge, vim.trim(s:sub(b + 1))
           local label = s:match('^|([^|]+)|')
           if label then
             if edge.label then return end
-            edge.label = label
+            edge.label, edge.byte = label, finish - #s + 1
             s = vim.trim(s:sub(#label + 3))
           end
+          offset = finish - #s
           if edge.label and edge.label:find('%c') then return end
         end
       end
@@ -82,7 +89,7 @@ end
 
 -- Span is measured across the direction of travel, in columns for TD
 -- and rows for LR. Reserve space for edge labels before placing siblings.
-local function tree(root, lr, remaining, limit, height)
+local function tree(root, lr, remaining, limit, height, record)
   local gap = lr and 1 or 3
   local function size(v, label)
     remaining = remaining - 1
@@ -121,6 +128,7 @@ local function tree(root, lr, remaining, limit, height)
     local bar = ('─'):rep(v.width - 2)
     local corners = v.decision and { '◇', '◇', '◇', '◇' } or { '┌', '┐', '└', '┘' }
     put(x, y, corners[1] .. bar .. corners[2])
+    record(y + 1, x + 1, v)
     put(x, y + 1, '│ ' .. v.label .. ' ' .. (lr and #kids > 0 and '├' or '│'))
     if not lr and #kids > 0 then
       bar = ('─'):rep(mid - x - 1) .. '┬' .. ('─'):rep(x + v.width - mid - 2)
@@ -156,10 +164,12 @@ local function tree(root, lr, remaining, limit, height)
       if lr then
         local left = fork and cross + 1 or x + v.width
         local edge = '─' .. label .. ('─'):rep(v.label_width - width(label) + 1) .. '▶'
+        record(t, left, link)
         put(left, t, edge)
         draw(child, left + width(edge), offset)
       else
         local stem = fork and cross + 1 or y + 3
+        record(stem, t + 1, link)
         put(t, stem, '│' .. (link.label and ' ' .. label or ''))
         put(t, stem + 1, '▼')
         draw(child, offset, stem + 2)
@@ -186,13 +196,22 @@ end
 local function layout(lines, limit, height)
   local root, lr, count, special = parse(lines)
   if not root or width('─▼▶◇') ~= 4 then return end
+  -- Both layouts report label starts in screen cells. Source locations
+  -- stay in bytes, so repeated labels and wide glyphs remain unambiguous.
+  local rows, labels = nil, {}
+  local function record(y, x, item)
+    if not item.label then return end
+    labels[y] = labels[y] or {}
+    labels[y][x] = { row = item.row, byte = item.byte, size = #item.label }
+  end
   if not special then
-    local rows = tree(root, lr, count, limit, height)
-    if rows then return rows end
+    rows = tree(root, lr, count, limit, height, record)
   end
-  if not lr then
-    return require('markdown.flow').compact(root, count, limit, height * 2)
+  if not rows and not lr then
+    labels = {}
+    rows = require('markdown.flow').compact(root, count, limit, height * 2, record)
   end
+  return rows, labels
 end
 
 function M.clear(buf, state)
@@ -222,8 +241,98 @@ function M.prepare(ctx)
   ctx.diagrams = state.diagram_views[win]
 end
 
--- Anchor the picture to the opening fence and hide the rest of its source.
--- Motions can query a block beyond the viewport without installing marks.
+-- Neovim cannot put the cursor on a virtual line. Paint the active
+-- diagram row on the opening fence, keeping the other rows above/below it.
+local function paint(buf, view, block, sub)
+  if block.active == sub then return end
+  local rows, first = block.rows, block.first
+  local text = rows[sub][1][1]
+  local padding = math.max(0, block.fence_width - width(text))
+  block.above = api.nvim_buf_set_extmark(buf, view.ns, first, 0, {
+    id = block.above, priority = 230, virt_text_win_col = 0,
+    virt_text = { { text .. (' '):rep(padding), 'Normal' } },
+    virt_lines = vim.list_slice(rows, 1, sub - 1), virt_lines_above = true,
+  })
+  block.below = api.nvim_buf_set_extmark(buf, view.ns, first, 0, {
+    id = block.below, virt_lines = vim.list_slice(rows, sub + 1),
+  })
+  block.active = sub
+end
+
+local function install(ctx, block, sub)
+  if not ctx.diagrams then M.prepare(ctx) end
+  local view = ctx.diagrams
+  if not block.active then
+    view.blocks[block.first] = block
+    api.nvim_buf_set_extmark(ctx.buf, view.ns, block.first + 1, 0, {
+      end_row = block.last, conceal_lines = '',
+    })
+  end
+  paint(ctx.buf, view, block, sub)
+end
+
+function M.focus(ctx, block, sub)
+  local previous = block.active or 1
+  if block.active == sub then return end
+  local before = vim.fn.winsaveview()
+  install(ctx, block, sub)
+  api.nvim__redraw({ win = ctx.win, valid = false })
+  -- When the viewport starts inside a diagram, topfill counts the virtual
+  -- rows above the anchor. Preserve the first visible row as it moves.
+  if before.topline == block.first + 1 then
+    local fill = math.max(0, math.min(ctx.height - 1, before.topfill + sub - previous))
+    vim.fn.winrestview({ topline = before.topline, topfill = fill })
+  end
+end
+
+-- Build cursor stops only when a motion reaches the diagram. Skip layout
+-- padding, but retain spaces within labels and every connector glyph.
+function M.positions(block)
+  if block.points then return block.points end
+  local lines = { diagram = block }
+  for i, chunks in ipairs(block.rows) do
+    local points, x, source, offset = {}, 0, nil, 0
+    local labels = block.labels[i]
+    for _, glyph in ipairs(vim.fn.split(chunks[1][1], [[\zs]])) do
+      if labels and labels[x] then source, offset = labels[x], 0 end
+      if source or glyph ~= ' ' then
+        points[#points + 1] = {
+          text = glyph, x = x, byte = source and source.byte + offset or 0,
+          source_row = source and block.first + source.row,
+        }
+      end
+      if source then
+        offset = offset + #glyph
+        if offset >= source.size then source = nil end
+      end
+      x = x + width(glyph)
+    end
+    if #points == 0 then points[1] = { text = ' ', x = 0, byte = 0 } end
+    lines[i] = points
+  end
+  block.points = lines
+  return lines
+end
+
+-- Resizing a split rebuilds its layout. A node can move to another row
+-- when the diagram switches between boxed and compact rendering.
+local function resume(ctx, block)
+  local last = ctx.state.cursors[ctx.win]
+  if not last or not last.lines.diagram or last.row ~= block.first
+      or last.tick ~= api.nvim_buf_get_changedtick(ctx.buf) then return 1 end
+  if last.source_row then
+    for sub, labels in pairs(block.labels) do
+      for _, label in pairs(labels) do
+        if block.first + label.row == last.source_row and last.byte >= label.byte
+            and last.byte < label.byte + label.size then
+          return sub
+        end
+      end
+    end
+  end
+  return math.min(last.sub, #block.rows)
+end
+
 function M.show(ctx, node, positions)
   local first, col = node:start()
   local last = node:named_child(node:named_child_count() - 1):start()
@@ -244,39 +353,19 @@ function M.show(ctx, node, positions)
     if block ~= nil then return block end
   end
   local lines = api.nvim_buf_get_lines(ctx.buf, first + 1, last, false)
-  local rows = layout(lines, ctx.width, height - 2)
+  local rows, labels = layout(lines, ctx.width, height - 2)
   local block = rows and {
     saved = math.max(0, last - first + 1 - #rows),
-    split = #rows > height - 2 and math.floor(#rows / 2) or nil,
-    height = #rows,
-    first = first, last = last,
+    first = first, last = last, rows = rows, labels = labels,
+    fence_width = width(api.nvim_buf_get_lines(ctx.buf, first, first + 1, false)[1]),
   } or false
   if positions then
     ctx.diagram_first, ctx.diagram_visible = first, block
-    return block
-  end
-  local view = ctx.diagrams
-  view.blocks[first] = block
-  if not block then return false end
-
-  local function anchor(row, text, virtual, above)
-    api.nvim_buf_set_extmark(ctx.buf, view.ns, row, 0, {
-      virt_text = text, virt_text_pos = 'overlay', priority = 230,
-      virt_lines = virtual, virt_lines_above = above,
-    })
-  end
-  -- Both fences are real cursor positions. Give each half of a tall
-  -- diagram its own stop, so scrolling never jumps over a screen of text.
-  if block.split then
-    local mid = block.split
-    anchor(first, rows[mid], vim.list_slice(rows, 1, mid - 1), true)
-    anchor(last, rows[#rows], vim.list_slice(rows, mid + 1, #rows - 1), true)
+  elseif block then
+    install(ctx, block, resume(ctx, block))
   else
-    anchor(first, table.remove(rows, 1), rows, false)
+    ctx.diagrams.blocks[first] = false
   end
-  api.nvim_buf_set_extmark(ctx.buf, view.ns, first + 1, 0, {
-    end_row = block.split and last - 1 or last, conceal_lines = '',
-  })
   return block
 end
 

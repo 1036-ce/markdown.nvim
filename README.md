@@ -144,8 +144,13 @@ flowchart TD
 
 Each split uses its own available width and height. Long top-down chains
 switch to compact rows when the boxes would exceed the window height.
-Use `j` and `k` to move past a diagram. For a compact diagram taller than
-one window, these keys stop in each half so you can see both parts.
+Use `j` and `k` to move through the diagram one screen row at a time.
+`h` and `l` visit text, borders, arrows and connectors, skipping layout
+padding. `0` and `$` go to the first and last visible characters on the
+row. `w`, `b` and `e` follow words in node and edge labels in reading
+order. Turning preview off on a label returns the cursor to that character
+in the Mermaid source. Generated borders and arrows return to the opening
+fence.
 
 Cycles, partial joins, nested parallel branches with joins, subgraphs,
 styling directives and other diagram types fall back to ordinary code

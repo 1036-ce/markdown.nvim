@@ -47,9 +47,46 @@ eq('│ 读取 Markdown ├──▶│ 解析语法树 ├──▶│ 是否�
 assert(screen(24):find('┌─是─▶│ 渲染内容 │', 1, true))
 assert(screen(28):find('└─否─▶│ 显示原文 │', 1, true))
 eq('after', screen(30))
-move('j', 9)
-move('j', 17)
-move('2k', 1)
+-- Test the actual cursor on the grid. Every row of an active diagram
+-- uses the same source fence, so a buffer line number can't prove this.
+local function at(keys, row, col, glyph)
+  vim.cmd('normal ' .. keys)
+  redraw()
+  local r, c = vim.fn.winline(), vim.fn.wincol()
+  eq({ row, col, glyph }, { r, c, vim.fn.screenstring(r, c) }, keys .. ' on ' .. screen(r))
+end
+local saved = vim.wo.virtualedit
+at('j', 2, 6, '┌')
+at('l', 2, 7, '─')
+at('h', 2, 6, '┌')
+at('gj', 3, 6, '│')
+at('w', 3, 8, '读')
+at('l', 3, 10, '取')
+at('w', 3, 13, 'M')
+at('e', 3, 20, 'n')
+at('2b', 3, 8, '读')
+at('$', 3, 22, '│')
+at('0', 3, 6, '│')
+at('2j', 5, 14, '│')
+at('j', 6, 14, '▼')
+at('w', 8, 9, '解')
+at('8j0', 16, 7, '┌')
+at('j', 17, 7, '│')
+at('w', 17, 9, '是')
+at('w', 17, 24, '否')
+at('b', 17, 9, '是')
+at('j$', 18, 22, '▼')
+at('gk', 17, 22, '│')
+at('5j0', 22, 1, 'b')
+eq(saved, vim.wo.virtualedit)
+at('4j0', 26, 1, '│')
+at('w', 26, 3, '读')
+at('2w', 26, 23, '解')
+at('h', 26, 21, '│')
+at('h', 26, 20, '▶')
+move('4j', 17)
+move('29k', 1)
+eq(saved, vim.wo.virtualedit)
 
 -- Each split makes its own decision about how much of the graph fits.
 local wide = api.nvim_get_current_win()
@@ -63,8 +100,8 @@ vim.o.columns = 45
 redraw()
 eq('between', screen(22))
 eq('flowchart LR', screen(24))
-move('2j', 11)
-move('2k', 1)
+move('22j', 11)
+move('22k', 1)
 vim.o.columns = columns
 vim.o.lines = 15
 redraw()
@@ -90,15 +127,16 @@ local long = vim.deepcopy(td)
 for i = 1, 80 do long[#long + 1] = 'row ' .. i end
 vim.list_extend(long, td)
 preview(long, { tables = false })
-move('j', 8)
-move('k', 1)
-move('81j', #long)
+at('j0', 2, 6, '│')
+move('19j', 8)
+move('20k', 1)
+move('119j', #long - #td + 1)
 local found = false
 for row = 1, api.nvim_win_get_height(0) do
   if screen(row):find('│ 渲染内容 │', 1, true) then found = true end
 end
 assert(found, 'last diagram not visible')
-move('k', #long - #td)
+move('20k', #long - #td)
 md.disable()
 
 preview({ '~~~mermaid', 'graph LR;', '%% comment', 'A["中文"] --> B --> C;', '~~~', 'end' })
@@ -154,25 +192,72 @@ eq('▼', vim.trim(screen(26)))
 eq(1, select(2, pixels:gsub('Merge', '')))
 eq('[ 完成 ]', vim.trim(screen(39)))
 eq('after', screen(40))
-move('j', #joined)
-move('k', 1)
+local expected = vim.split(pixels, '\n')
+move('39j', #joined)
+move('39k', 1)
 vim.o.lines = 22
 redraw()
-move('j', 2)
-assert(grid():find('开始 → 读取', 1, true))
-move('j', #joined - 1)
-assert(grid():find('└.*┬.*┘'), 'join hidden when moving down')
-assert(grid():find('[ 完成 ]', 1, true))
-move('j', #joined)
-move('k', #joined - 1)
-move('k', 2)
-assert(grid():find('开始 → 读取', 1, true), 'top hidden when moving up')
-move('k', 1)
+local function check_row(key, i)
+  vim.cmd('normal ' .. key)
+  redraw()
+  local row = vim.fn.winline()
+  eq(expected[i], screen(row), key .. ' diagram line ' .. i)
+  assert(row <= api.nvim_win_get_height(0))
+  assert(not grid():find('flowchart', 1, true))
+end
+for i = 2, 40 do check_row('j', i) end
+for i = 39, 1, -1 do check_row('k', i) end
 vim.o.lines = height
 redraw()
 eq('after', screen(40))
 md.disable()
 eq(joined, api.nvim_buf_get_lines(buf, 0, -1, false))
+
+-- Preserve the source position of each label, including two identical
+-- labels in a chain, CJK text, and the label on a dotted edge.
+local repeated = {
+  'before', '```mermaid', 'flowchart TD',
+  '  A["中文 Go"] --> B["中文 Go"]', '  B -->|下一步| C["完成"]',
+  '```', 'after',
+}
+preview(repeated, { tables = false })
+at('j3w', 8, 6, '中')
+vim.cmd('topleft vsplit')
+redraw()
+at('l', 8, 8, '文')
+at('j', 9, 8, '─')
+vim.cmd('close')
+redraw()
+eq('中', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+vim.o.columns = 80
+redraw()
+at('l', 8, 8, '文')
+vim.o.columns = columns
+redraw()
+at('w', 8, 11, 'G')
+md.disable()
+eq({ 4, repeated[4]:find('Go"]$', 1) - 1 }, api.nvim_win_get_cursor(0))
+eq(saved, vim.wo.virtualedit)
+preview(repeated)
+at('j5w', 10, 11, '下')
+md.disable()
+eq({ 5, repeated[5]:find('下一步', 1, true) - 1 }, api.nvim_win_get_cursor(0))
+
+preview(joined)
+move('19j0w', 2)
+eq('关', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+move('e', 2)
+md.disable()
+eq({ 8, joined[8]:find('据', 1, true) - 1 }, api.nvim_win_get_cursor(0))
+eq(saved, vim.wo.virtualedit)
+md.enable()
+redraw()
+eq('据', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()), 'toggle back into label')
+move('h', 2)
+eq('数', vim.fn.screenstring(vim.fn.winline(), vim.fn.wincol()))
+md.disable()
+eq({ 8, joined[8]:find('数', 1, true) - 1 }, api.nvim_win_get_cursor(0))
+eq(saved, vim.wo.virtualedit)
 
 preview({ '```mermaid', 'graph TB', 'A -.->|等待| B --> C', '```' })
 eq('┊ 等待', vim.trim(screen(2)))
