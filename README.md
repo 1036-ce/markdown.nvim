@@ -100,13 +100,43 @@ vim.keymap.set('n', '<leader>mp', '<cmd>Markdown toggle<cr>', { desc = 'Toggle M
 - Pipe tables get a bold header, light borders, and left, center or right
   alignment from the delimiter row. Column widths use the displayed
   text, including wide characters and inline formatting.
-- Both code fences and the language label are hidden, leaving the two
+- Mermaid flowcharts can render as Unicode diagrams in the same buffer.
+- For other code blocks, the fences and language label are hidden, leaving the two
   rows in place. Code syntax highlighting uses Neovim's active Tree-sitter highlighter
   and the parser for that language, when available.
 
 The source, line count, folding and `wrap` settings stay intact. Hidden
-characters can change where long lines wrap. There is no math typesetting,
-diagram rendering or image decoding.
+characters can change where long lines wrap. There is no math typesetting
+or image decoding.
+
+### Mermaid flowcharts
+
+Put a flowchart in a top-level `mermaid` fence and run `:Markdown toggle`.
+The renderer uses Lua and Neovim's display widths, including for Chinese
+labels. It requires no Mermaid parser, external command or graphics protocol.
+
+```mermaid
+flowchart TD
+    A[Read Markdown] --> B{Preview enabled?}
+    B -->|Yes| C[Render]
+    B -->|No| D[Show source]
+```
+
+Use `flowchart` or `graph` with `TD` / `TB` (top down) or `LR` (left to
+right). Write one statement per line. Nodes can have plain IDs, rectangular
+labels (`A[Start]`) or decision labels (`B{Ready?}`). Connect them with
+`-->`, chain arrows, or label a branch with `-->|Yes|`.
+
+The diagram must form a single tree. Joins, cycles, subgraphs, styling
+directives and other diagram types fall back to ordinary code blocks.
+The same applies to blocks over 48 nodes, 128 source lines or 512 bytes
+per line. Each split shows the diagram only if it fits the text width
+and leaves two rows of vertical space. Resizing the window updates the
+preview. Use `j` and `k` to move past a diagram. At the start or end of
+a file, the diagram remains reachable even without adjacent text.
+
+Set `mermaid = false` to keep flowcharts as code. Setting
+`code_blocks = false` also disables Mermaid rendering.
 
 ### Tables
 
@@ -178,6 +208,7 @@ require('markdown').setup({
   tables = true,
   table_max_width = 100, -- display columns, 0 uses the full window
   code_blocks = true,
+  mermaid = true, -- render supported flowcharts in fenced code blocks
   links = true, -- includes images
   checkboxes = true,
   symbols = {

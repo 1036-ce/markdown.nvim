@@ -5,6 +5,7 @@ local defaults = {
   tables = true,
   table_max_width = 100,
   code_blocks = true,
+  mermaid = true,
   links = true,
   checkboxes = true,
   symbols = {

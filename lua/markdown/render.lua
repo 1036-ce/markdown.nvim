@@ -17,6 +17,36 @@ local blocks = ts.query.parse('markdown', [[
 
 local tables = ts.query.parse('markdown', '[(pipe_table) (ERROR)] @table')
 
+local diagrams = ts.query.parse('markdown', [[
+  ((fenced_code_block
+    (info_string (language) @lang)
+    (code_fence_content)
+    (fenced_code_block_delimiter)) @diagram
+    (#eq? @lang "mermaid"))
+]])
+
+local function flowcharts(ctx, tree, first, last, positions)
+  if not tree or not config.options.code_blocks or not config.options.mermaid then return end
+  if not positions and ctx.state.diagram_views then
+    require('markdown.mermaid').prepare(ctx)
+  end
+  -- A compact LR diagram can expose more fences below the original
+  -- viewport. Only count blocks crossing a query boundary once.
+  local minimum = 0
+  while first < last do
+    local stop = last
+    for id, node in diagrams:iter_captures(tree:root(), ctx.buf, first, stop) do
+      if diagrams.captures[id] == 'diagram' and node:start() >= minimum then
+        local visible, saved = require('markdown.mermaid').show(ctx, node, positions)
+        if positions then return visible end
+        last = last + (saved or 0)
+      end
+    end
+    first, minimum = stop, stop
+  end
+  if not positions then ctx.last = last end
+end
+
 local inlines = ts.query.parse('markdown_inline', [[
   (strong_emphasis) @Bold
   (emphasis) @Italic
@@ -126,6 +156,7 @@ local function block(ctx, name, node)
       virt_text_pos = 'overlay',
     })
   elseif name == 'code' and opts.code_blocks then
+    if ctx.diagrams and ctx.diagrams.blocks[r] then return end
     mark(ctx, r, c, er, ec, 'CodeBlock', { hl_eol = true, priority = 80 })
   elseif name == 'fence' and opts.code_blocks then
     replace(ctx, r, c, #line(ctx, r))
@@ -217,8 +248,16 @@ end
 function M.positions(ctx, row, text)
   ctx.parser:parse({ row, row + 1 })
   ctx.cell_width = measure_inline
+  local tree = ctx.parser:trees()[1]
+  if flowcharts(ctx, tree, row, row + 1, true) then
+    -- Keep a landing point at the file boundaries so that a motion can
+    -- scroll a leading or trailing picture fully into view.
+    if row == 0 or row == ctx.count - 1 then
+      return { { { byte = 0, x = 0, text = '' } } }
+    end
+    return {}
+  end
   if config.options.tables then
-    local tree = ctx.parser:trees()[1]
     for _, node in tables:iter_captures(tree:root(), ctx.buf, row, row + 1) do
       local lines = require('markdown.table').positions(ctx, node, row, text)
       if lines then
@@ -238,6 +277,9 @@ function M.init_tables(buf)
 end
 
 function M.clear(buf, state)
+  if state.diagram_views then
+    require('markdown.mermaid').clear(buf, state)
+  end
   if package.loaded['markdown.table'] then
     require('markdown.table').clear(buf, state)
   end
@@ -253,8 +295,9 @@ function M.start(active)
         return false
       end
       -- The previous bottom is an estimate based on source line heights.
-      -- Compact tables may expose more rows on the very same redraw.
-      local last = config.options.tables and top + api.nvim_win_get_height(win) or bottom + 1
+      -- Compact tables and diagrams may expose more rows on this redraw.
+      local compact = config.options.tables or (config.options.code_blocks and config.options.mermaid)
+      local last = compact and top + api.nvim_win_get_height(win) or bottom + 1
       local hl = ts.highlighter.active[buf]
       if hl and hl.tree == state.parser and hl.parsing then
         return false
@@ -265,14 +308,16 @@ function M.start(active)
       ctx = {
         buf = buf,
         win = win,
+        first = top, last = last,
         parser = state.parser,
         state = state,
         cell_width = measure_inline,
         width = api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff,
       }
+      local tree = state.parser:trees()[1]
+      flowcharts(ctx, tree, top, last)
+      if ctx.last > last then state.parser:parse({ last, ctx.last }) end
       if config.options.tables then
-        local tree = state.parser:trees()[1]
-        ctx.first, ctx.last = top, last
         if state.table_views then
           require('markdown.table').prepare(ctx)
         end
