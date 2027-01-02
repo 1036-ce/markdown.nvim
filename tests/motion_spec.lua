@@ -150,4 +150,83 @@ move('j', 3, 8, 's')
 move('j', 5, 8, 'w')
 move('k', 3, 8, 's')
 md.disable()
+
+if api.nvim__buf_set_conceal_provider then
+  -- Motions follow rendered wrap boundaries on prose lines with long URLs.
+  vim.o.columns, vim.o.lines = 25, 10
+  preview({
+    'See [site](https://example.org/very/long/path/exceeding/width) trailing words here',
+    'next',
+  })
+  eq('See site ↗ trailing words', screen(1))
+  eq(' here', screen(2))
+  move('0', 1, 1, 'S')
+  move('$', 1, 25, 's')
+  move('l', 2, 1, ' ')
+  move('l', 2, 2, 'h')
+  move('h', 2, 1, ' ')
+  move('h', 1, 25, 's')
+  move('j', 2, 5, 'e')
+  move('k', 1, 25, 's')
+  move('j', 2, 5, 'e')
+  move('j', 3, 4, 't')
+  move('2k', 1, 25, 's')
+  move('0', 1, 1, 'S')
+  move('4w', 1, 21, 'w')
+  move('w', 2, 2, 'h')
+  move('b', 1, 21, 'w')
+  md.disable()
+
+  -- Linebreak and scrolling onto an off-screen wrapped URL line.
+  vim.o.columns, vim.o.lines = 22, 6
+  vim.wo.linebreak = true
+  preview({
+    'r1', 'r2', 'r3', 'r4', 'r5',
+    'See [site](https://example.org/very/long/url) hello wonderful world',
+    'after',
+  })
+  vim.cmd('normal 5j')
+  vim.cmd('redraw')
+  eq('See site ↗ hello', screen(fn.winline()))
+  eq('wonderful world', screen(fn.winline() + 1))
+  move('0$', fn.winline(), 17, ' ')
+  move('j0', 5, 1, 'w')
+  move('$', 5, 15, 'd')
+  move('j', 5, 5, 'r')
+  eq('after', screen(5))
+  vim.wo.linebreak = false
+  md.disable()
+end
+
+-- Moving onto double-width Chinese cells in a wrapped table and leaving via
+-- native motions must not reflow the row or leave stale cursor adjustments.
+for _, width in ipairs({ 56, 40 }) do
+  vim.o.columns, vim.o.lines = width, 25
+  preview({
+    'before', '',
+    '| 字段 | 含义 |',
+    '|---|---|',
+    '| `content_size_in_bytes` | Deletion Vector 数据块大小 |',
+    '| `record_count` | 删除文件记录数或删除位图中的位置数量 |',
+    '| `key_metadata` | 删除文件的加密元数据 |',
+    '', 'after',
+  })
+  local base = {}
+  for r = 1, 20 do base[r] = screen(r) end
+  api.nvim_win_set_cursor(0, { 6, 0 })
+  vim.cmd('normal 0')
+  vim.cmd('redraw')
+  for _ = 1, 25 do
+    vim.cmd('normal l')
+    vim.cmd('redraw')
+    for r = 1, 20 do eq(base[r], screen(r), 'corrupted while moving at width ' .. width) end
+  end
+  vim.cmd('normal! }')
+  vim.cmd('redraw')
+  for r = 1, 20 do eq(base[r], screen(r), 'corrupted after leaving table at width ' .. width) end
+  local view = require('markdown.state').active[api.nvim_get_current_buf()].table_views[api.nvim_get_current_win()]
+  eq(nil, view.adjust, 'stale adjust extmark after leaving table')
+  md.disable()
+end
+
 vim.o.columns, vim.o.lines = columns, height

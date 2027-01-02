@@ -16,15 +16,21 @@ local function suspend_markup(buf)
   end
   local block = hl:get_query('markdown')
   local inline = hl:get_query('markdown_inline')
-  local b, i, lines = block._query, inline._query, hl._conceal_line
-  block._query, inline._query, hl._conceal_line = nil, nil, false
+  local b, i = block._query, inline._query
+  local lines, has_lines, has_conceal = hl._conceal_line, hl._has_conceal_line, hl._has_conceal
+  block._query, inline._query = nil, nil
+  hl._conceal_line, hl._has_conceal_line, hl._has_conceal = false, false, false
   hl._conceal_checked = {}
-  local ns = api.nvim_get_namespaces()['nvim.treesitter.highlighter']
-  if ns then
-    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local namespaces = api.nvim_get_namespaces()
+  for _, name in ipairs({ 'nvim.treesitter.highlighter', 'nvim.treesitter.highlighter.conceal' }) do
+    local ns = namespaces[name]
+    if ns then
+      api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    end
   end
   return function()
-    block._query, inline._query, hl._conceal_line = b, i, lines
+    block._query, inline._query = b, i
+    hl._conceal_line, hl._has_conceal_line, hl._has_conceal = lines, has_lines, has_conceal
     hl._conceal_checked = {}
   end
 end
@@ -148,8 +154,13 @@ function M.enable(buf)
     parser = parser,
     windows = {},
     tables = {},
+    concealed = {},
     modifiable = vim.bo[buf].modifiable,
   }
+  if api.nvim__buf_set_conceal_provider then
+    api.nvim__buf_set_conceal_provider(buf, true)
+    M.active[buf].conceal_provider = true
+  end
   if config.options.tables then
     render.init_tables(buf)
   end
@@ -175,6 +186,9 @@ function M.disable(buf)
   M.active[buf] = nil
   motion.detach(buf, state)
   render.clear(buf, state)
+  if state.conceal_provider then
+    api.nvim__buf_set_conceal_provider(buf, false)
+  end
   for win in pairs(state.windows) do
     if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then
       restore(state, win)

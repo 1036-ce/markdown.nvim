@@ -165,3 +165,70 @@ redraw()
 eq('# New text', screen(1))
 md.disable()
 eq('', vim.v.errmsg)
+
+if api.nvim__buf_set_conceal_provider then
+  local columns, height = vim.o.columns, vim.o.lines
+
+  -- Long prose lines with concealed URLs wrap by rendered display width.
+  vim.o.columns, vim.o.lines = 40, 20
+  vim.cmd('enew')
+  vim.bo.filetype = 'markdown'
+  api.nvim_buf_set_lines(0, 0, -1, false, {
+    'See [site](https://example.org/very/long/path/that/exceeds/forty/columns/easily) and more text here that is still short.',
+    'Prefix [a](https://example.org/1111111111111111111111111111111111111111) middle [b](https://example.org/2222222222222222222222222222222222222222) suffix',
+    '中文[链接标题](https://example.org/very/long/path/that/exceeds/forty/columns/easily)后续还有很长一段中文文本测试折行效果看看对不对',
+    '',
+    ('-'):rep(80),
+    'after',
+  })
+  md.enable()
+  redraw()
+  eq('See site ↗ and more text here that is st', screen(1))
+  eq('ill short.', screen(2))
+  eq('Prefix a ↗ middle b ↗ suffix', screen(3))
+  eq('中文链接标题 ↗后续还有很长一段中文文本测', screen(4))
+  eq('试折行效果看看对不对', screen(5))
+  eq('', screen(6))
+  eq(('─'):rep(40), screen(7))
+  eq('after', screen(8))
+  md.disable()
+  local cns = api.nvim_get_namespaces()['markdown.conceal']
+  eq(0, #api.nvim_buf_get_extmarks(0, cns, 0, -1, {}))
+
+  -- Splits of different widths and wide-to-narrow resizes reflow independently.
+  vim.o.columns, vim.o.lines = 70, 12
+  vim.cmd('enew')
+  vim.bo.filetype = 'markdown'
+  api.nvim_buf_set_lines(0, 0, -1, false, {
+    'See [site](https://example.org/very/long/path/that/exceeds/forty) and trailing words.',
+    'after',
+  })
+  md.enable()
+  vim.cmd('vsplit')
+  vim.cmd('vertical resize 20')
+  redraw()
+  eq('See site ↗ and trail│See site ↗ and trailing words.', screen(1))
+  eq('ing words.          │after', screen(2))
+  eq('after               │~', screen(3))
+  vim.cmd('only')
+  md.disable()
+
+  -- Jumping to the bottom fills the viewport using concealed line heights.
+  vim.o.columns, vim.o.lines = 40, 12
+  vim.cmd('enew')
+  vim.bo.filetype = 'markdown'
+  local many = {}
+  for i = 1, 50 do
+    many[i] = ('%02d See [site](https://example.org/very/long/path/%02d/exceeds/forty) tail %02d.'):format(i, i, i)
+  end
+  api.nvim_buf_set_lines(0, 0, -1, false, many)
+  md.enable()
+  redraw()
+  vim.cmd('normal! G')
+  vim.cmd('redraw')
+  eq('40 See site ↗ tail 40.', screen(1))
+  eq('50 See site ↗ tail 50.', screen(11))
+  md.disable()
+
+  vim.o.columns, vim.o.lines = columns, height
+end

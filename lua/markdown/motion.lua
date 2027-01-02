@@ -2,47 +2,147 @@ local api, fn = vim.api, vim.fn
 local render = require('markdown.render')
 local M = {}
 
+local function prose_fallback(ctx, row, text, items)
+  local lines, line, x = {}, {}, 0
+  if not api.nvim__buf_set_conceal_provider then
+    local boundary = ctx.width
+    local length = fn.virtcol({ row + 1, #text })
+    local function next_byte()
+      if length <= boundary then
+        return math.huge
+      end
+      local col = fn.virtcol2col(ctx.win, row + 1, boundary + 1)
+      boundary = boundary + ctx.width
+      return col > 0 and col - 1 or math.huge
+    end
+    local stop = next_byte()
+    for _, item in ipairs(items) do
+      while item.byte >= stop do
+        if #line > 0 then
+          lines[#lines + 1] = line
+        end
+        line, x, stop = {}, 0, next_byte()
+      end
+      item.x = x
+      line[#line + 1] = item
+      x = x + fn.strdisplaywidth(item.text, x)
+    end
+    if #line > 0 then
+      lines[#lines + 1] = line
+    end
+    lines.offscreen = true
+    return lines
+  end
+  local lb = vim.wo[ctx.win].linebreak
+  local breakat = lb and vim.o.breakat or nil
+  for _, item in ipairs(items) do
+    local w = fn.strdisplaywidth(item.text, x)
+    if x > 0 and x + w > ctx.width then
+      if lb then
+        local split
+        for j = #line, 1, -1 do
+          local ch = line[j].text
+          if #ch == 1 and breakat:find(ch, 1, true) then
+            split = j
+            break
+          end
+        end
+        if split and split < #line then
+          local rest = {}
+          for j = split + 1, #line do
+            rest[#rest + 1] = line[j]
+            line[j] = nil
+          end
+          lines[#lines + 1] = line
+          line, x = {}, 0
+          for _, carried in ipairs(rest) do
+            carried.x = x
+            line[#line + 1] = carried
+            x = x + fn.strdisplaywidth(carried.text, x)
+          end
+          w = fn.strdisplaywidth(item.text, x)
+        end
+      end
+      if x > 0 and x + w > ctx.width then
+        lines[#lines + 1] = line
+        line, x = {}, 0
+        w = fn.strdisplaywidth(item.text, x)
+      end
+    end
+    item.x = x
+    line[#line + 1] = item
+    x = x + w
+  end
+  if #line > 0 then
+    lines[#lines + 1] = line
+  end
+  lines.offscreen = true
+  return lines
+end
+
 -- Points have a source byte (for yanks and leaving preview) and a screen
 -- column (for vertical motions). A source line may have zero or many rows.
 local function prose(ctx, row, text, conceals)
   if text == '' then
     return { { { byte = 0, x = 0, text = '' } } }
   end
-  local lines, line, byte, skip, x = {}, {}, 0, 0, 0
-  local boundary = ctx.width
-  local length = fn.virtcol({ row + 1, #text })
-  local function next_byte()
-    if not ctx.wrap or length <= boundary then
-      return math.huge
-    end
-    local col = fn.virtcol2col(ctx.win, row + 1, boundary + 1)
-    boundary = boundary + ctx.width
-    return col > 0 and col - 1 or math.huge
-  end
-  local stop = next_byte()
+  local items, byte, skip = {}, 0, 0
   for _, glyph in ipairs(fn.split(text, [[\zs]])) do
-    if byte >= stop then
-      if #line > 0 then
-        lines[#lines + 1] = line
-      end
-      line, x, stop = {}, 0, next_byte()
-    end
     if byte >= skip then
       local visible = glyph
       if conceals[byte] then
         skip, visible = unpack(conceals[byte])
       end
       if visible ~= '' then
-        line[#line + 1] = { byte = byte, x = x, text = visible }
-        x = x + fn.strdisplaywidth(visible, x)
+        items[#items + 1] = { byte = byte, text = visible }
       end
     end
     byte = byte + #glyph
   end
-  if #line > 0 then
-    lines[#lines + 1] = line
+  if #items == 0 then
+    return {}
   end
-  return lines
+  if not ctx.wrap then
+    local x = 0
+    for _, item in ipairs(items) do
+      item.x = x
+      x = x + fn.strdisplaywidth(item.text, x)
+    end
+    return { items }
+  end
+  local first = fn.screenpos(ctx.win, row + 1, items[1].byte + 1)
+  local last = fn.screenpos(ctx.win, row + 1, items[#items].byte + 1)
+  if first.row > 0 and last.row > 0 then
+    if first.row == last.row then
+      local x = 0
+      for _, item in ipairs(items) do
+        item.x = x
+        x = x + fn.strdisplaywidth(item.text, x)
+      end
+      return { items }
+    end
+    local origin = ctx.wincol + ctx.textoff
+    local lines, line, current_row = {}, {}, first.row
+    for _, item in ipairs(items) do
+      local sp = fn.screenpos(ctx.win, row + 1, item.byte + 1)
+      if sp.row == 0 then
+        return prose_fallback(ctx, row, text, items)
+      end
+      if sp.row ~= current_row then
+        if #line > 0 then
+          lines[#lines + 1] = line
+        end
+        line, current_row = {}, sp.row
+      end
+      item.x = sp.col - origin
+      line[#line + 1] = item
+    end
+    if #line > 0 then
+      lines[#lines + 1] = line
+    end
+    return lines
+  end
+  return prose_fallback(ctx, row, text, items)
 end
 
 local function read(ctx, row)
@@ -152,9 +252,22 @@ local function current(win, last)
   return cur[2] == last.row + 1 and cur[3] == last.col and cur[4] == last.off
 end
 
+local function clear_adjust(buf, view)
+  if view and view.adjust then
+    for _, id in ipairs(view.adjust) do
+      api.nvim_buf_del_extmark(buf, view.ns, id)
+    end
+    view.adjust, view.adjust_row = nil, nil
+  end
+end
+
 function M.restore(win, state)
   local last = state.cursors[win]
   state.cursors[win] = nil
+  local view = state.table_views and state.table_views[win]
+  if view and api.nvim_win_is_valid(win) then
+    clear_adjust(api.nvim_win_get_buf(win), view)
+  end
   if last and last.virtualedit then
     local same = current(win, last)
     vim.wo[win][0].virtualedit = last.virtualedit
@@ -190,9 +303,19 @@ local function screen_column(ctx, row, column)
   local glyph = fn.strcharpart(fn.getline('.'):sub(col + 1), 0, 1, true)
   if #glyph <= 1 or fn.strdisplaywidth(glyph) ~= 2 then return end
   local view = ctx.state.table_views[ctx.win]
-  view.adjust = api.nvim_buf_set_extmark(ctx.buf, view.ns, row, col, {
-    end_col = col + #glyph, conceal = ' ', priority = 300,
-  })
+  local ids = {
+    api.nvim_buf_set_extmark(ctx.buf, view.ns, row, col, {
+      end_col = col + #glyph, conceal = ' ', priority = 300,
+    }),
+  }
+  -- Keep the source line's wrapped display width unchanged on Neovim 0.13+,
+  -- where stored conceal extmarks reflow 'wrap'.
+  if api.nvim__buf_set_conceal_provider then
+    ids[2] = api.nvim_buf_set_extmark(ctx.buf, view.ns, row, col + #glyph, {
+      virt_text = { { '_' } }, virt_text_pos = 'inline', right_gravity = false, priority = 300,
+    })
+  end
+  view.adjust, view.adjust_row = ids, row
   vim.cmd.normal({ args = { (column + 1) .. '|' }, bang = true })
 end
 
@@ -200,10 +323,7 @@ local function place(ctx, pos, goal)
   local win, state, p = ctx.win, ctx.state, point(pos)
   local last = state.cursors[win]
   local view = state.table_views and state.table_views[win]
-  if view and view.adjust then
-    api.nvim_buf_del_extmark(ctx.buf, view.ns, view.adjust)
-    view.adjust = nil
-  end
+  clear_adjust(ctx.buf, view)
   local saved = last and last.virtualedit
   if pos.lines.projected or pos.lines.diagram then
     -- Overlay text can extend past EOL or have a different column order.
@@ -255,11 +375,14 @@ end
 
 local function context(buf, state)
   local win = api.nvim_get_current_win()
+  local info = fn.getwininfo(win)[1]
   return {
     buf = buf, win = win, state = state, parser = state.parser,
     count = api.nvim_buf_line_count(buf), wrap = vim.wo[win].wrap,
     height = api.nvim_win_get_height(win),
-    width = math.max(1, api.nvim_win_get_width(win) - fn.getwininfo(win)[1].textoff),
+    width = math.max(1, api.nvim_win_get_width(win) - info.textoff),
+    textoff = info.textoff,
+    wincol = info.wincol,
   }
 end
 
@@ -292,7 +415,7 @@ local function move(buf, state, key)
     byte, goal = last.byte, last.goal
     -- A split can return to its previous size with a new set of marks.
     -- Look up the live diagram rather than reusing a detached layout.
-    if not last.lines.diagram and last.width == ctx.width and last.height == ctx.height
+    if not last.lines.diagram and not last.lines.offscreen and last.width == ctx.width and last.height == ctx.height
         and last.wrap == ctx.wrap and last.tick == ctx.tick then
       lines = last.lines
     end

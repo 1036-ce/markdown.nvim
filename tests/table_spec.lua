@@ -428,4 +428,29 @@ eq('│ x │ [Go](https://example.org │', screen(3))
 eq('│   │ /' .. ('x'):rep(23) .. ' │', screen(4))
 md.disable()
 md.setup()
-vim.o.columns = columns
+
+-- Wrapped tables with Chinese cells keep their layout under linebreak and
+-- when cursor adjustments run and the cursor leaves the table.
+vim.o.columns, vim.o.lines = 35, 30
+vim.wo.linebreak = true
+api.nvim_buf_set_lines(0, 0, -1, false, {
+  '| 字段 | 含义 |',
+  '|---|---|',
+  '| `file_type` | Position Delete 或 Equality Delete |',
+  '| `content_size_in_bytes` | Deletion Vector 数据块大小 |',
+  '| `record_count` | 删除文件记录数或删除位图中的位置数量 |',
+  '| `key_metadata` | 删除文件的加密元数据 |',
+  '',
+  'after',
+})
+vim.cmd('normal! gg')
+md.enable()
+redraw()
+for row = 1, 20 do
+  local text = screen(row)
+  assert(not text:find('|', 1, true) and not text:find('`', 1, true),
+    'raw table source leaked under linebreak at row ' .. row .. ': ' .. text)
+end
+md.disable()
+vim.wo.linebreak = false
+vim.o.lines, vim.o.columns = height, columns

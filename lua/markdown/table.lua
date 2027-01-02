@@ -46,7 +46,14 @@ function M.prepare(ctx)
       compact = {}, anchors = {},
     }
   end
-  ctx.view = views[win]
+  local view = views[win]
+  if view.adjust and api.nvim_win_get_cursor(win)[1] - 1 ~= view.adjust_row then
+    for _, id in ipairs(view.adjust) do
+      api.nvim_buf_del_extmark(ctx.buf, view.ns, id)
+    end
+    view.adjust, view.adjust_row = nil, nil
+  end
+  ctx.view = view
 end
 
 function M.finish(ctx)

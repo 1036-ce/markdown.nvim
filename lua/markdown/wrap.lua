@@ -180,7 +180,7 @@ end
 -- cannot be reached with gj/gk when one cell exceeds the window height.
 local function reserve(ctx, row, text, count)
   local chars = vim.fn.split(text, [[\zs]])
-  if #chars < count or text:find('\t') then
+  if #chars < count or text:find('\t') or vim.wo[ctx.win].linebreak then
     return
   end
   local starts, remaining = { 0 }, vim.fn.strdisplaywidth(text)
